@@ -119,6 +119,15 @@ const Inquiry = mongoose.model("CyberInquiry", new mongoose.Schema({
     createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 60 },
 }));
 const Access = mongoose.model("CyberAccess", new mongoose.Schema({ _id: String, level: { type: String, default: null }, updatedAt: Date }));
+const Watch = mongoose.model("CyberWatch", new mongoose.Schema({
+    _id: String, tag: String, avatar: String, addedById: String, addedByTag: String, addedAt: { type: Date, default: Date.now },
+    lastActiveAt: Date, inactAlertAt: Date, note: String,
+}));
+const WatchReq = mongoose.model("CyberWatchReq", new mongoose.Schema({
+    userId: { type: String, index: true }, userTag: String, userAvatar: String, byId: String, byTag: String,
+    status: { type: String, default: "pending", index: true }, decidedBy: String,
+    createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
+}));
 // تسجيل الروم الصوتي: البوت يكتب الجلسات والقطع الصوتية، والموقع يقرأها (نفس التعريف بالضبط بملف البوت)
 const VoiceSess = VOICE_CONN.model("CyberVoiceSess", new mongoose.Schema({
     sid: { type: String, unique: true }, chId: String, chName: String,
@@ -1480,9 +1489,9 @@ app.post("/api/notices/op", auth, wrap(async (req, res) => {
     if (me.level === "full") return res.status(400).json({ error: "أنت من القيادة — ما تحتاج ترسل إشعار" });
     const id = String(req.body.eventId || "");
     if (!mongoose.isValidObjectId(id)) return res.status(400).json({ error: "عملية غير صحيحة" });
-    const e = await Event.findById(id).select("title details kind actorTag actorId rule targetId targetTag").lean();
+    const e = await Event.findById(id).select("title details kind actorTag actorId rule targetId targetTag data.watch").lean();
     if (!e) return res.status(404).json({ error: "العملية غير موجودة" });
-    if (e.kind !== "suspicious") return res.status(400).json({ error: "الإشعار للعمليات المشبوهة فقط" });
+    if (e.kind !== "suspicious" && !(e.data && e.data.watch)) return res.status(400).json({ error: "الإشعار للعمليات المشبوهة فقط" });
     const ck = me.id + "|" + id;
     if (Date.now() - (noticeCool.get(ck) || 0) < 60000) return res.status(429).json({ error: "أرسلت إشعار لهذي العملية قبل شوي — انتظر دقيقة" });
     noticeCool.set(ck, Date.now());
@@ -1632,6 +1641,72 @@ async function pollBotSignals() {
     } catch (e) { console.error("pollBotSignals:", e.message); }
     finally { sigBusy = false; }
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// 👁️ المراقبة + 📂 رفع تحقيق — قائد/نائب مباشرة، والأعضاء طلب يرجع للقيادة السيبرانية
+// ══════════════════════════════════════════════════════════════════════════
+const watchWho = req => ({ byId: req.session.user.id, byTag: req.session.user.tag });
+app.get("/api/watch", auth, wrap(async (req, res) => {
+    if (req.session.user.level !== "full") return res.json({ canManage: false });
+    const [list, reqs] = await Promise.all([Watch.find().sort({ addedAt: -1 }).lean(), WatchReq.find({ status: "pending" }).sort({ createdAt: -1 }).lean()]);
+    res.json({
+        canManage: true,
+        list: list.map(w => ({ id: String(w._id), tag: w.tag, avatar: w.avatar || "", addedByTag: w.addedByTag || "", addedAt: w.addedAt, lastActiveAt: w.lastActiveAt || w.addedAt, note: w.note || "" })),
+        reqs: reqs.map(r => ({ id: String(r._id), userId: r.userId, userTag: r.userTag, userAvatar: r.userAvatar || "", byTag: r.byTag, createdAt: r.createdAt })),
+    });
+}));
+app.post("/api/watch", auth, wrap(async (req, res) => {
+    const me = req.session.user, target = String((req.body && req.body.target) || "").trim();
+    if (target.length < 2 || target.length > 100) return res.status(400).json({ error: "اكتب يوزر أو آيدي الشخص" });
+    const request = me.level !== "full";
+    const r = await callBot("watch_add", { target, request, ...watchWho(req) }, 30000);
+    if (request) {
+        await createNotice({ type: "member", subjectId: r.id, subjectTag: clip(r.tag, 60), reason: "طلب تعيين تحت المراقبة — اعتمده من زر «تعيين شخص تحت المراقبة» ← تبويب الطلبات", senderId: me.id, senderTag: me.tag, senderAvatar: me.avatar });
+        await panelLog(req, "طلب مراقبة عضو", "الشخص: " + r.tag, { targetId: r.id, targetTag: r.tag });
+    } else await panelLog(req, "تعيين عضو تحت المراقبة", "الشخص: " + r.tag, { targetId: r.id, targetTag: r.tag });
+    res.json({ ok: true, requested: request, tag: r.tag });
+}));
+app.post("/api/watch/:id/remove", auth, full, wrap(async (req, res) => {
+    if (!/^\d{5,25}$/.test(req.params.id)) return res.status(400).json({ error: "آيدي غير صالح" });
+    await callBot("watch_remove", { id: req.params.id, ...watchWho(req) }, 30000);
+    res.json({ ok: true });
+}));
+app.post("/api/watch/req/:rid/decide", auth, full, wrap(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.rid)) return res.status(400).json({ error: "طلب غير صحيح" });
+    const r = await callBot("watch_req_decide", { rid: req.params.rid, approve: !!(req.body && req.body.approve), ...watchWho(req) }, 30000);
+    await panelLog(req, r.approved ? "اعتماد طلب مراقبة" : "رفض طلب مراقبة", "الشخص: " + (r.tag || ""));
+    res.json({ ok: true, approved: r.approved });
+}));
+// أعماله كاملة بالسيرفر (كل العمليات اللي هو منفّذها أو عليه)
+app.get("/api/watch/:id/events", auth, full, wrap(async (req, res) => {
+    const id = req.params.id;
+    if (!/^\d{5,25}$/.test(id)) return res.status(400).json({ error: "آيدي غير صالح" });
+    const events = await Event.find({ $or: [{ "data.watchId": id }, { actorId: id }, { targetId: id }] }).sort({ createdAt: -1 }).limit(200).select("-data.messages").lean();
+    res.json({ events });
+}));
+app.post("/api/watch/events/:eid/punish", auth, full, wrap(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.eid)) return res.status(400).json({ error: "عملية غير صحيحة" });
+    const b = req.body || {};
+    const r = await callBot("watch_punish", { eventId: req.params.eid, action: String(b.action || ""), minutes: Number(b.minutes) || 0, reason: clip(b.reason, 200), ...watchWho(req) }, 45000);
+    res.json({ ok: true, msg: r.msg });
+}));
+app.post("/api/watch/events/:eid/high", auth, full, wrap(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.eid)) return res.status(400).json({ error: "عملية غير صحيحة" });
+    await callBot("watch_high", { eventId: req.params.eid, ...watchWho(req) }, 30000);
+    res.json({ ok: true });
+}));
+// 📂 رفع تحقيق: يتعبّى من الموقع ويوصل روم التحقيق بالديسكورد
+app.post("/api/invest", auth, wrap(async (req, res) => {
+    const me = req.session.user, b = req.body || {};
+    const target = String(b.target || "").trim(), reason = clip(b.reason, 300), summary = clip(b.summary, 1500), evidence = clip(b.evidence, 1500);
+    if (target.length < 2 || target.length > 100) return res.status(400).json({ error: "اكتب يوزر أو آيدي المعني بالتحقيق" });
+    if (reason.length < 3) return res.status(400).json({ error: "اكتب سبب فتح الملف" });
+    if (summary.length < 3) return res.status(400).json({ error: "اكتب ملخص الواقعة" });
+    const when = b.when && !isNaN(Date.parse(b.when)) ? new Date(b.when).toISOString() : "";
+    const r = await callBot("invest_create", { target, reason, summary, evidence, when, requesterId: me.id, requesterTag: me.tag }, 45000);
+    await panelLog(req, "رفع ملف تحقيق", "رقم الملف: " + r.fileNo + "\nالمعني: " + (r.targetTag || target), { targetId: r.targetId, targetTag: r.targetTag });
+    res.json({ ok: true, fileNo: r.fileNo, seq: r.seq });
+}));
 
 // ══════════════════════════════════════════════════════════════════════════
 // نظام الخطر — زر لصاحب الصفحة فقط: يرسل «خطر — شخص مشبوه» للوق
@@ -1812,6 +1887,12 @@ input:focus, select:focus { outline:none; border-color:var(--gold-soft); }
 .log-item.sus { border-color:rgba(239,68,68,0.55); background:rgba(239,68,68,0.06); }
 .log-item.sus.medium { border-color:rgba(234,179,8,0.55); background:rgba(234,179,8,0.05); }
 .log-item.fin { opacity:.6; }
+.log-item.watchev { border-color:#ef4444; border-right:4px solid #ef4444; background:rgba(239,68,68,0.11); }
+.wbar { display:flex; gap:6px; align-items:center; flex-shrink:0; }
+.wbtn { background:rgba(239,68,68,0.15); border:1px solid #ef4444; color:#fecaca; padding:0.3rem 0.65rem; border-radius:8px; cursor:pointer; font-family:inherit; font-size:0.8rem; font-weight:bold; white-space:nowrap; }
+.wbtn.inv { background:rgba(59,130,246,0.15); border-color:#3b82f6; color:#bfdbfe; }
+.wbtn .s { display:none; }
+@media (max-width:900px) { .wbtn .l { display:none; } .wbtn .s { display:inline; } .wbtn { padding:0.3rem 0.5rem; font-size:0.75rem; } }
 .log-body { flex:1; min-width:210px; }
 .log-title { font-weight:800; margin-bottom:4px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 .log-det { color:#cbd5e1; white-space:pre-line; line-height:1.8; font-size:13px; word-break:break-word; }
@@ -2041,7 +2122,7 @@ function loginPage(mode, detail) {
 const CLIENT = String.raw`
 var PAGES=[['logs','📜 اللوق'],['stats','📊 الإحصائيات'],['bots','🤖 البوتات'],['perms','🔐 صلاحيات السيرفر'],['bans','🔨 الباندات']];
 var S={page:'logs',q:'',cat:'',unres:false,cu:false,events:[],sig:'',timer:null,permsTab:'roles',permsView:'danger',permsQ:'',meta:null,presence:true,level:'view',meId:null,tf:null};
-var CATS=[['','الكل'],['sus','⚠️ العمليات المشبوهة'],['newacc','🆕 حسابات جديدة'],['join','دخول'],['leave','خروج'],['kick','طرد'],['ban','حظر'],['role','الرتب'],['inquiry','📩 استفسارات الرتب'],['channel','القنوات'],['voice','🎙️ الرومات الصوتية'],['message','الرسائل المحذوفة'],['probot','🧹 حذف عبر ProBot'],['bot','البوتات'],['webhook','ويبهوكس'],['everyone','منشن everyone'],['server','إعدادات السيرفر'],['panel','عمليات اللوحة']];
+var CATS=[['','الكل'],['sus','⚠️ العمليات المشبوهة'],['watch','🔴 تحت المراقبة'],['newacc','🆕 حسابات جديدة'],['join','دخول'],['leave','خروج'],['kick','طرد'],['ban','حظر'],['role','الرتب'],['inquiry','📩 استفسارات الرتب'],['channel','القنوات'],['voice','🎙️ الرومات الصوتية'],['message','الرسائل المحذوفة'],['probot','🧹 حذف عبر ProBot'],['bot','البوتات'],['webhook','ويبهوكس'],['everyone','منشن everyone'],['server','إعدادات السيرفر'],['panel','عمليات اللوحة']];
 var RULE_AR={danger_manual:'خطر',new_account:'حساب جديد',mass_roles_created:'رتب جماعية',mass_role_delete:'حذف رتب',mass_channel_create:'إنشاء قنوات',mass_channel_delete:'حذف قنوات',mass_ban:'حظر جماعي',mass_kick:'طرد جماعي',dangerous_perm_grant:'صلاحيات خطيرة',dangerous_role_assigned:'رتبة خطيرة',bot_added:'بوت جديد',webhook_created:'ويبهوك',everyone_spam:'منشن everyone',mass_join:'غارة دخول',mass_msg_delete:'مسح ضخم',server_changed:'إعدادات السيرفر'};
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
@@ -2483,6 +2564,7 @@ function ask(msg){return new Promise(function(res){modal('<h3>تأكيد</h3><p 
 /* ── التنقل ── */
 function pagesList(){var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);}return p;}
 function buildNav(){
+  var wb=$('wbar');if(wb)wb.style.display='flex';
   var list=pagesList();
   $('navlinks').innerHTML=list.map(function(p){return '<button class="'+(S.page===p[0]?'on':'')+'" onclick="go(\''+p[0]+'\')">'+p[1]+'</button>';}).join('');
   $('drawer-items').innerHTML=list.map(function(p){return '<button class="item '+(S.page===p[0]?'on':'')+'" onclick="go(\''+p[0]+'\')">'+p[1]+'</button>';}).join('');
@@ -2661,8 +2743,9 @@ function drawEvents(more){
 }
 function evRow(e){
   var sus=e.kind==='suspicious';
-  var cls='log-item'+(sus?' sus '+e.severity:'')+(e.resolved?' fin':'');
+  var cls='log-item'+(sus?' sus '+e.severity:'')+(e.resolved?' fin':'')+((e.data&&e.data.watch)?' watchev':'');
   var badge=sus?(e.resolved?'<span class="badge done">✅ محلولة</span>':'<span class="badge '+(e.severity==='high'?'high':'medium')+'">⚠️ '+esc(RULE_AR[e.rule]||'مشبوهة')+'</span>'):'';
+  if(e.data&&e.data.watch)badge='<span class="badge high">🔴 تحت المراقبة</span>'+badge;
   var meta='🕒 '+ago(e.createdAt)+' — '+fmt(e.createdAt);
   if(e.actorTag)meta='👤 '+esc(e.actorTag)+' &nbsp;•&nbsp; '+meta;
   if(e.targetTag&&e.cat!=='role'&&e.cat!=='channel')meta+=' &nbsp;•&nbsp; 🎯 '+esc(e.targetTag);
@@ -2670,6 +2753,12 @@ function evRow(e){
   var acts='';
   if(e.hasMsgs)acts+='<button class="btn sm gray" onclick="showMsgs(\''+e._id+'\')">📄 عرض الرسائل</button>';
   if(e.data&&e.data.recRoom&&S.level==='full')acts+=e.data.sid?'<button class="btn sm" onclick="vrOpen(\''+e.data.sid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button>':'<span class="badge low">بدون تسجيل</span>';
+  if(e.data&&e.data.watch){
+    if(S.level==='full'){
+      acts+='<button class="btn sm danger" data-id="'+e._id+'" onclick="watchPunish(this.dataset.id)">⚖️ العقوبة المناسبة</button>';
+      acts+=(e.data.sentHigh)?'<span class="badge done">✅ أُرسل للقيادة العليا</span>':'<button class="btn sm" data-id="'+e._id+'" onclick="watchHigh(this)">📨 إرسال للقيادة العليا</button>';
+    }else acts+='<button class="btn sm" data-id="'+e._id+'" onclick="notifyLead(this.dataset.id,this)">🔔 إرسال للقيادة السيبرانية</button>';
+  }
   if(sus&&S.level==='full'){
     if(e.remedy)acts+='<button class="btn sm danger" onclick="doRemedy(\''+e._id+'\',this)">'+esc(e.remedy.label)+'</button>';
     if(!e.resolved)acts+='<button class="btn sm ok" onclick="doResolve(\''+e._id+'\',this)">✅ حل العملية</button>';
@@ -2930,7 +3019,7 @@ function weeksHtml(w){
 }
 
 /* ══ نشاط بوت آخر 7 أيام ══ */
-var CAT_AR={join:'دخول',leave:'خروج',kick:'طرد',ban:'حظر',role:'الرتب',inquiry:'استفسارات الرتب',channel:'القنوات',voice:'الرومات الصوتية',message:'الرسائل',bot:'البوتات',webhook:'ويبهوكس',everyone:'منشن everyone',server:'إعدادات السيرفر',panel:'اللوحة',other:'أخرى'};
+var CAT_AR={watch:'🔴 تحت المراقبة',join:'دخول',leave:'خروج',kick:'طرد',ban:'حظر',role:'الرتب',inquiry:'استفسارات الرتب',channel:'القنوات',voice:'الرومات الصوتية',message:'الرسائل',bot:'البوتات',webhook:'ويبهوكس',everyone:'منشن everyone',server:'إعدادات السيرفر',panel:'اللوحة',other:'أخرى'};
 S.botNames={};
 async function openBotAct(id){
   var nm=S.botNames[id]||'بوت';
@@ -3313,6 +3402,118 @@ function editOv(cid,tid){
 function setTri(b,s){var row=b.closest('.prow');row.setAttribute('data-s',s);row.querySelectorAll('.tri button').forEach(function(x){x.classList.remove('on');});b.classList.add('on');}
 
 /* ══ إشعارات القيادة ══ */
+/* ══ 👁️ المراقبة + 📂 رفع تحقيق ══ */
+var WT={data:null};
+function wLabel(t){return '<label style="display:block;color:#60a5fa;font-size:13px;margin:12px 0 6px">'+t+'</label>';}
+function watchForm(req){
+  return '<div class="muted" style="font-size:13px;line-height:1.9">'
+    +(req?'ضع يوزر الشخص اللي تبيه تحت المراقبة. الطلب ما ينفّذ على طول — يوصل للقيادة السيبرانية (القائد والنائب) وينتظر اعتمادهم.'
+         :'ضع يوزر الشخص (أو الآيدي). بعد الإرسال كل شي يسويه بالسيرفر يطلع باللوق بعلامة حمراء 🔴 (كتابة، رومات صوتية، رتب، إجراءات إدارية)، ويجيك تنبيه لو انعطى رتبة بصلاحيات خطيرة جداً أو ما تفاعل 5 أيام.')
+    +'</div>'+wLabel('يوزر / آيدي الشخص')
+    +'<input id="wTarget" placeholder="مثال: username أو 123456789012345678" autocomplete="off" style="width:100%">'
+    +'<div class="row" style="justify-content:flex-start;gap:8px;margin-top:16px"><button class="btn" id="wSend" onclick="watchSend()">إرسال</button><button class="btn gray" onclick="closeModal()">إلغاء</button></div>';
+}
+async function openWatch(tab){
+  if(S.level!=='full'){modal('<h3 style="color:#60a5fa">👁️ تعيين شخص تحت المراقبة</h3>'+watchForm(true));return;}
+  modal('<h3>👁️ تعيين شخص تحت المراقبة</h3><div class="card center muted">جاري التحميل...</div>');
+  try{WT.data=await api('/api/watch');}catch(e){closeModal();toast(e.message);return;}
+  watchDraw(typeof tab==='string'?tab:'add');
+}
+function watchDraw(tab){
+  var j=WT.data,tabs=[['add','➕ تعيين'],['list','👁️ تحت المراقبة ('+j.list.length+')'],['reqs','⏳ الطلبات ('+j.reqs.length+')']];
+  var head='<h3 style="color:#60a5fa">👁️ تعيين شخص تحت المراقبة</h3><div class="row" style="justify-content:flex-start;flex-wrap:wrap;gap:6px;margin-bottom:10px">'
+    +tabs.map(function(t){return '<button class="btn sm '+(t[0]===tab?'':'gray')+'" data-t="'+t[0]+'" onclick="watchDraw(this.dataset.t)">'+t[1]+'</button>';}).join('')+'</div>';
+  var body='';
+  if(tab==='add')body=watchForm(false);
+  else if(tab==='list'){
+    body=j.list.length?j.list.map(function(w){
+      return '<div class="card" style="margin:8px 0;padding:10px"><div style="display:flex;align-items:center;gap:10px">'
+        +(w.avatar?'<img src="'+esc(w.avatar)+'" style="width:36px;height:36px;border-radius:50%">':'')
+        +'<div style="min-width:0;flex:1"><b>'+esc(w.tag)+'</b><div class="muted" style="font-size:11px;line-height:1.7">🆔 '+esc(w.id)+'<br>👤 عيّنه: '+esc(w.addedByTag||'—')+' • '+ago(w.addedAt)+'<br>🕒 آخر تفاعل: '+ago(w.lastActiveAt)+'</div></div></div>'
+        +'<div class="row" style="justify-content:flex-start;flex-wrap:wrap;gap:6px;margin-top:8px"><button class="btn sm" data-id="'+esc(w.id)+'" data-t="'+esc(w.tag)+'" onclick="watchEvents(this)">📜 أعماله كاملة</button>'
+        +'<button class="btn sm danger" data-id="'+esc(w.id)+'" data-t="'+esc(w.tag)+'" onclick="watchRemove(this)">❌ إلغاء المراقبة</button></div></div>';
+    }).join(''):'<div class="card center muted">ما فيه أحد تحت المراقبة</div>';
+  }else{
+    body=j.reqs.length?j.reqs.map(function(r){
+      return '<div class="card" style="margin:8px 0;padding:10px"><div style="display:flex;align-items:center;gap:10px">'
+        +(r.userAvatar?'<img src="'+esc(r.userAvatar)+'" style="width:36px;height:36px;border-radius:50%">':'')
+        +'<div style="min-width:0;flex:1"><b>'+esc(r.userTag)+'</b><div class="muted" style="font-size:11px;line-height:1.7">📨 الطلب من: '+esc(r.byTag)+' • '+ago(r.createdAt)+'</div></div></div>'
+        +'<div class="row" style="justify-content:flex-start;gap:6px;margin-top:8px"><button class="btn sm ok" data-id="'+esc(r.id)+'" data-a="1" onclick="watchDecide(this)">✅ قبول</button>'
+        +'<button class="btn sm danger" data-id="'+esc(r.id)+'" data-a="0" onclick="watchDecide(this)">✖ رفض</button></div></div>';
+    }).join(''):'<div class="card center muted">ما فيه طلبات معلّقة</div>';
+  }
+  modal(head+'<div style="max-height:62vh;overflow:auto">'+body+'</div>'+(tab==='add'?'':'<div class="row" style="justify-content:flex-start;margin-top:12px"><button class="btn gray" onclick="closeModal()">إغلاق</button></div>'));
+}
+async function watchSend(){
+  var el=$('wTarget'),v=(el&&el.value||'').trim();
+  if(v.length<2){toast('اكتب يوزر أو آيدي الشخص');return;}
+  var b=$('wSend');b.disabled=true;b.textContent='جاري الإرسال...';
+  try{
+    var r=await api('/api/watch',{method:'POST',body:JSON.stringify({target:v})});
+    toast(r.requested?'📨 انرسل الطلب للقيادة السيبرانية — ينتظر اعتمادهم':'✅ '+r.tag+' صار تحت المراقبة');
+    if(S.level==='full')openWatch('list');else closeModal();
+  }catch(e){toast(e.message);b.disabled=false;b.textContent='إرسال';}
+}
+async function watchRemove(b){
+  if(!(await ask('إلغاء المراقبة عن '+b.dataset.t+'؟')))return;
+  try{await api('/api/watch/'+b.dataset.id+'/remove',{method:'POST'});toast('تم إلغاء المراقبة');}catch(e){toast(e.message);}
+  openWatch('list');
+}
+async function watchDecide(b){
+  var ap=b.dataset.a==='1';
+  try{await api('/api/watch/req/'+b.dataset.id+'/decide',{method:'POST',body:JSON.stringify({approve:ap})});toast(ap?'✅ انقبل الطلب — صار تحت المراقبة':'تم رفض الطلب');}catch(e){toast(e.message);}
+  openWatch(ap?'list':'reqs');
+}
+async function watchEvents(b){
+  var id=b.dataset.id,tg=b.dataset.t;
+  modal('<h3>📜 أعمال '+esc(tg)+'</h3><div class="card center muted">جاري التحميل...</div>');
+  var j;try{j=await api('/api/watch/'+id+'/events');}catch(e){closeModal();toast(e.message);return;}
+  modal('<h3 style="color:#ef4444">📜 أعمال '+esc(tg)+' الكاملة</h3><div class="muted" style="font-size:12px;margin-bottom:8px">آخر '+j.events.length+' عملية (الأحدث أول) — اللي عليه 🔴 من المراقبة</div>'
+    +'<div style="max-height:64vh;overflow:auto">'+(j.events.length?j.events.map(evRow).join(''):'<div class="card center muted">ما فيه أعمال مسجّلة بعد</div>')+'</div>'
+    +'<div class="row" style="justify-content:flex-start;margin-top:12px"><button class="btn gray" data-t="list" onclick="openWatch(this.dataset.t)">رجوع</button><button class="btn gray" onclick="closeModal()">إغلاق</button></div>');
+}
+/* ⚖️ العقوبة المناسبة + 📨 القيادة العليا (على عمليات المراقبة) */
+function watchPunish(eid){
+  var opts=[['timeout:10','⏱️ تايم أوت 10 دقائق'],['timeout:60','⏱️ تايم أوت ساعة'],['timeout:360','⏱️ تايم أوت 6 ساعات'],['timeout:1440','⏱️ تايم أوت يوم'],['timeout:10080','⏱️ تايم أوت أسبوع'],['warn:0','⚠️ إنذار بالخاص'],['strip:0','🧹 سحب كل رتبه'],['kick:0','🥾 طرد من السيرفر'],['ban:0','🔨 حظر من السيرفر']];
+  modal('<h3 style="color:#ef4444">⚖️ العقوبة المناسبة</h3>'+wLabel('السبب (اختياري — يوصل له بالإنذار ويتسجّل)')+'<input id="wpReason" maxlength="200" autocomplete="off" style="width:100%">'
+    +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px">'
+    +opts.map(function(o){return '<button class="btn sm '+(/kick|ban/.test(o[0])?'danger':'gray')+'" data-a="'+o[0]+'" data-e="'+eid+'" onclick="watchDoPunish(this)">'+o[1]+'</button>';}).join('')
+    +'</div><div class="row" style="justify-content:flex-start;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button></div>');
+}
+async function watchDoPunish(b){
+  var p=b.dataset.a.split(':'),reason=($('wpReason')&&$('wpReason').value||'').trim(),lbl=b.textContent,eid=b.dataset.e;
+  if(!(await ask('تأكيد العقوبة: '+lbl+' ؟')))return;
+  try{var r=await api('/api/watch/events/'+eid+'/punish',{method:'POST',body:JSON.stringify({action:p[0],minutes:Number(p[1])||0,reason:reason})});closeModal();toast('✅ تم: '+(r.msg||lbl));}
+  catch(e){toast(e.message);}
+}
+async function watchHigh(b){
+  if(!(await ask('إرسال هذي العملية للقيادة العليا؟')))return;
+  b.disabled=true;
+  try{await api('/api/watch/events/'+b.dataset.id+'/high',{method:'POST'});toast('📨 انرسلت للقيادة العليا');b.outerHTML='<span class="badge done">✅ أُرسل للقيادة العليا</span>';}
+  catch(e){toast(e.message);b.disabled=false;}
+}
+/* 📂 رفع تحقيق على شخص */
+function openInvest(){
+  modal('<h3 style="color:#60a5fa">📂 رفع تحقيق على شخص</h3><div class="muted" style="font-size:12px;line-height:1.8">🛡️ طلب فتح ملف تحقيق – الأمن السيبراني<br>رقم الطلب ورقم الملف ومقدم الطلب والتاريخ يتعبّون تلقائياً.</div>'
+    +wLabel('اسم المعني بالتحقيق (يوزر / آيدي)')+'<input id="ivTarget" autocomplete="off" style="width:100%">'
+    +wLabel('سبب فتح الملف')+'<input id="ivReason" maxlength="300" autocomplete="off" style="width:100%">'
+    +wLabel('ملخص الواقعة')+'<textarea id="ivSummary" rows="4" maxlength="1500" style="width:100%"></textarea>'
+    +wLabel('الأدلة المرفقة (روابط أو وصف)')+'<textarea id="ivEvidence" rows="3" maxlength="1500" style="width:100%"></textarea>'
+    +wLabel('وقت التحقيق (اختياري)')+'<input id="ivWhen" type="datetime-local" style="width:100%">'
+    +'<div class="row" style="justify-content:flex-start;gap:8px;margin-top:16px"><button class="btn" id="ivSend" onclick="investSend()">إرسال</button><button class="btn gray" onclick="closeModal()">إلغاء</button></div>');
+}
+async function investSend(){
+  var g=function(i){var e=$(i);return e?(e.value||'').trim():'';};
+  var t=g('ivTarget'),r=g('ivReason'),s=g('ivSummary'),ev=g('ivEvidence'),w=g('ivWhen');
+  if(t.length<2){toast('اكتب يوزر أو آيدي المعني');return;}
+  if(r.length<3){toast('اكتب سبب فتح الملف');return;}
+  if(s.length<3){toast('اكتب ملخص الواقعة');return;}
+  var b=$('ivSend');b.disabled=true;b.textContent='جاري الإرسال...';
+  try{
+    var j=await api('/api/invest',{method:'POST',body:JSON.stringify({target:t,reason:r,summary:s,evidence:ev,when:w?new Date(w).toISOString():''})});
+    closeModal();toast('✅ انرسل ملف التحقيق رقم '+j.fileNo);
+  }catch(e){toast(e.message);b.disabled=false;b.textContent='إرسال';}
+}
 async function notifyLead(id,b){
   if(b)b.disabled=true;
   try{await api('/api/notices/op',{method:'POST',body:JSON.stringify({eventId:id})});toast('🔔 تم إرسال الإشعار لقائد الأمن السيبراني ونائبه');}
@@ -4422,7 +4623,7 @@ function liveRefresh(d){
 function appPage() {
     return HEAD(CONFIG.SITE_NAME + " — " + CONFIG.SITE_SUB) + `<body>
 <nav>
-  <div class="nav-start"><button class="hamburger-btn" onclick="openDrawer()" aria-label="القائمة">☰</button><button class="danger-btn" id="dangerBtn" onclick="openDanger()">🚨 نظام الخطر</button><div class="logo" id="logoTg" onclick="logoTap()">🛡️ ${CONFIG.SITE_NAME}<span class="hide-sm"> — ${CONFIG.SITE_SUB}</span></div></div>
+  <div class="nav-start"><button class="hamburger-btn" onclick="openDrawer()" aria-label="القائمة">☰</button><button class="danger-btn" id="dangerBtn" onclick="openDanger()">🚨 نظام الخطر</button><div class="logo" id="logoTg" onclick="logoTap()">🛡️ ${CONFIG.SITE_NAME}<span class="hide-sm"> — ${CONFIG.SITE_SUB}</span></div><div class="wbar" id="wbar" style="display:none"><button class="wbtn" onclick="openWatch()"><span class="l">👁️ تعيين شخص تحت المراقبة</span><span class="s">👁️ مراقبة</span></button><button class="wbtn inv" onclick="openInvest()"><span class="l">📂 رفع تحقيق على شخص</span><span class="s">📂 تحقيق</span></button></div></div>
   <ul class="nav-links" id="navlinks"></ul>
   <div class="userchip" id="uchip"></div>
 </nav>
