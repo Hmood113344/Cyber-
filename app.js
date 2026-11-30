@@ -487,6 +487,12 @@ const recAdmin = wrap(async (req, res, next) => {
     if (req.session.user.id !== REC_ADMIN_ID) return res.status(403).json({ error: "هذي الصفحة مخصّصة لصاحبها فقط" });
     next();
 });
+// 🎤 التحدث بالروم: القائد + النائب (level = full) + صاحب الصفحة — مو شخص واحد فقط
+const canTalkUser = u => !!u && (u.id === REC_ADMIN_ID || u.level === "full");
+const talkOnly = wrap(async (req, res, next) => {
+    if (!canTalkUser(req.session.user)) return res.status(403).json({ error: "التحدث للقائد والنائب فقط" });
+    next();
+});
 // ── حذف عملية من اللوق نهائيًا: لقائد الأمن السيبراني فقط، بدون ما ينسجّل أنه حذف ──
 const LOG_DELETE_ID = "1003511814140743825";
 app.delete("/api/events/:id", auth, wrap(async (req, res) => {
@@ -510,7 +516,7 @@ app.get("/api/me", auth, wrap(async (req, res) => {
             if (n && n.type === "op" && n.rule === "new_account" && (n.recipients || []).includes(req.session.user.id)) allowInfo = { id: String(n._id), senderTag: n.senderTag, subjectTag: n.subjectTag || "—", allowed: !!n.allowedBy };
         }
     }
-    res.json({ user: req.session.user, presence: await getPresence(), recAdmin: req.session.user.id === REC_ADMIN_ID, danger: req.session.user.id === DANGER_ID, logDel: req.session.user.id === LOG_DELETE_ID, openOp, allowInfo });
+    res.json({ user: req.session.user, presence: await getPresence(), recAdmin: req.session.user.id === REC_ADMIN_ID, canTalk: canTalkUser(req.session.user), danger: req.session.user.id === DANGER_ID, logDel: req.session.user.id === LOG_DELETE_ID, openOp, allowInfo });
 }));
 
 // ── بث فوري (SSE): يخبر الموقع إنه فيه تحديث جديد باللوق، بدون أي ريفرش للصفحة ──
@@ -1212,7 +1218,7 @@ app.get("/api/rec/sessions", auth, wrap(async (req, res) => {
 app.get("/api/rec/live/:sid/info", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).json({ error: "جلسة غير صحيحة" });
-    const d = await VoiceSess.findOne({ sid }).select("chName startedAt endedAt lastAt stays speech mutes").lean();
+    const d = await VoiceSess.findOne({ sid }).select("chId chName startedAt endedAt lastAt stays speech mutes").lean();
     if (!d) return res.status(404).json({ error: "الجلسة غير موجودة" });
     const now = Date.now(), last = {}, people = {};
     (d.speech || []).forEach(e => { if (Array.isArray(e) && e.length >= 3) { const u = String(e[0]), t = Number(e[2]); if (!last[u] || t >= last[u].t) last[u] = { on: e[1] === 1, t }; } });
@@ -1229,7 +1235,7 @@ app.get("/api/rec/live/:sid/info", auth, wrap(async (req, res) => {
         const mic = speaking ? "open" : (mlast[x.uid] ? (mlast[x.uid].m ? "muted" : "open") : null);   // null = تسجيل قديم بدون بيانات المايك
         return { uid: x.uid, name: x.name, avatar: x.avatar, speaking, mic };
     });
-    res.json({ chName: d.chName || "", ended: !!d.endedAt, people: list });
+    res.json({ chId: d.chId || null, chName: d.chName || "", ended: !!d.endedAt, people: list });
 }));
 // ⚡ بث مباشر شبه فوري: حزم Opus خام [طول 2 بايت][حزمة] — المتصفح يفك ترميزها ويشغّلها بـ Web Audio (بدون مخزن المتصفح الكبير)
 //   الجديد يوصل من الـchange stream لحظة كتابته، وفيه فحص احتياطي لو القاعدة ما تدعمه. علامة نهاية الجلسة: FF FF
@@ -1244,6 +1250,7 @@ app.get("/api/rec/live/:sid/raw", auth, wrap(async (req, res) => {
     const write = b => { try { res.write(b); lastSend = Date.now(); } catch { closed = true; } };
     const cleanup = () => { closed = true; try { if (cs) cs.close().catch(() => { }); } catch { } };
     req.on("close", cleanup);
+    write(Buffer.from([0, 0]));   // نبضة فورية: المتصفح يعرف إن الاتصال انفتح (وتكسر أي تخزين مؤقت بالاستضافة)
     try {   // نبدأ من الحاضر دائماً (ما نرجع للكلام القديم)
         const lt = await LiveChunk.findOne({ sid }).sort({ seq: -1 }).select("seq").lean();
         last = lt ? lt.seq : -1;
@@ -1259,12 +1266,12 @@ app.get("/api/rec/live/:sid/raw", auth, wrap(async (req, res) => {
     while (!closed) {
         try {
             const now = Date.now();
-            if (now - lastPoll >= (csOk ? 1500 : 60)) {   // فحص احتياطي (يلقط أي قطعة ضاعت، أو هو الأساس لو الـchange stream ما اشتغل)
+            if (now - lastPoll >= (csOk ? 400 : 60)) {   // فحص احتياطي (يلقط أي قطعة ضاعت، أو هو الأساس لو الـchange stream ما اشتغل)
                 lastPoll = now;
                 const parts = await LiveChunk.find({ sid, seq: { $gt: last } }).sort({ seq: 1 }).limit(200).select("data seq").lean();
                 for (const c of parts) { if (c.seq > last) { last = c.seq; write(binBin(c.data)); } }
             }
-            if (Date.now() - lastSend > 4000) write(Buffer.from([0, 0]));   // نبضة تبقي الاتصال حي
+            if (Date.now() - lastSend > 2000) write(Buffer.from([0, 0]));   // نبضة تبقي الاتصال حي
             if (++tick % 40 === 0) {
                 const sd = await VoiceSess.findOne({ sid }).select("endedAt").lean();
                 if (!sd || sd.endedAt) { ended = true; break; }
@@ -1346,12 +1353,12 @@ const TalkState = mongoose.model("CyberTalkState", new mongoose.Schema({
 const talkAuth = wrap(async (req, res, next) => {
     const u = req.session.user;
     if (!u) return res.status(401).json({ error: "سجّل دخولك" });
-    if (u.id !== REC_ADMIN_ID) return res.status(403).json({ error: "التحدث للقائد فقط" });
+    if (!canTalkUser(u)) return res.status(403).json({ error: "التحدث للقائد والنائب فقط" });
     next();
 });
 const talkSid = req => { const s = String(req.params.sid || ""); return /^[\w-]{4,60}$/.test(s) ? s : null; };
 const talkTid = req => { const t = String(req.query.tid || ""); return /^[a-f0-9]{12}$/.test(t) ? t : null; };
-app.post("/api/rec/talk/:sid/start", auth, recAdmin, wrap(async (req, res) => {
+app.post("/api/rec/talk/:sid/start", auth, talkOnly, wrap(async (req, res) => {
     const sid = talkSid(req);
     if (!sid) return res.status(400).json({ error: "جلسة غير صحيحة" });
     const s = await VoiceSess.findOne({ sid, endedAt: null }).select("_id").lean();
@@ -1362,7 +1369,7 @@ app.post("/api/rec/talk/:sid/start", auth, recAdmin, wrap(async (req, res) => {
     await TalkChunk.collection.insertOne({ sid, tid, seq: 0, rate: 24000, data: Buffer.alloc(0), createdAt: new Date() }, { writeConcern: { w: 1, j: false } });   // علامة بداية يلقطها البوت
     res.json({ tid });
 }));
-app.get("/api/rec/talk/:sid/state", auth, recAdmin, wrap(async (req, res) => {
+app.get("/api/rec/talk/:sid/state", auth, talkOnly, wrap(async (req, res) => {
     const sid = talkSid(req);
     if (!sid) return res.status(400).json({ error: "جلسة غير صحيحة" });
     const d = await TalkState.findById(sid).lean();
@@ -4216,10 +4223,11 @@ window.addEventListener('beforeunload',function(){
 });
 var LV=null;
 /* ⚡ مشغّل البث المباشر: حزم Opus خام ← WebCodecs ← Web Audio (تأخير ~100-150ms بدل ثواني مخزن المتصفح) */
-function lvRaw(sid,st,onFail,onOk){
+function lvRaw(sid,st,onFail,onOk,onConn){
   var AC=window.AudioContext||window.webkitAudioContext;
   var ctx;try{ctx=new AC({sampleRate:48000,latencyHint:'interactive'});}catch(e){ctx=new AC();}
   var ac=new AbortController(),dead=false,next=0,ts=0,buf=new Uint8Array(0),gotAudio=false,JIT=0.12,lastUnder=0;
+  var lastRx=Date.now(),wd=setInterval(function(){if(!dead&&Date.now()-lastRx>9000)fail('stall');},2000);
   try{ctx.resume();}catch(e){}
   var dec=new AudioDecoder({
     output:function(ad){
@@ -4241,16 +4249,17 @@ function lvRaw(sid,st,onFail,onOk){
     error:function(e){if(!dead)fail('decoder');}
   });
   function fail(why){if(dead)return;api_stop();onFail(why);}
-  function api_stop(){dead=true;try{ac.abort();}catch(e){}try{dec.close();}catch(e){}try{ctx.close();}catch(e){}}
+  function api_stop(){dead=true;clearInterval(wd);try{ac.abort();}catch(e){}try{dec.close();}catch(e){}try{ctx.close();}catch(e){}}
   try{dec.configure({codec:'opus',sampleRate:48000,numberOfChannels:1});}catch(e){api_stop();throw e;}
   fetch('/api/rec/live/'+encodeURIComponent(sid)+'/raw?t='+Date.now(),{signal:ac.signal,cache:'no-store',credentials:'same-origin'}).then(function(r){
     if(!r.ok||!r.body)throw new Error('http '+r.status);
+    lastRx=Date.now();if(onConn)onConn();
     var rd=r.body.getReader();
     (function pump(){
       rd.read().then(function(x){
         if(dead)return;
         if(x.done){fail('closed');return;}
-        var v=x.value,t=new Uint8Array(buf.length+v.length);t.set(buf);t.set(v,buf.length);buf=t;
+        lastRx=Date.now();var v=x.value,t=new Uint8Array(buf.length+v.length);t.set(buf);t.set(v,buf.length);buf=t;
         var p=0;
         while(buf.length-p>=2){
           var len=buf[p]|(buf[p+1]<<8);
@@ -4392,8 +4401,8 @@ function rmBar(){
   var b=$('rm-bar');if(!b||!RM)return;
   var exit='<button class="rm-b danger" id="rm-exit">📞 خروج</button>';
   if(!RM.talking){
-    b.innerHTML=(S.recAdmin?'<button class="rm-b blue" id="rm-talk">🎤 تحدث</button>':'')+exit;
-    if(S.recAdmin)$('rm-talk').onclick=function(){
+    b.innerHTML=(S.canTalk?'<button class="rm-b blue" id="rm-talk">🎤 تحدث</button>':'')+exit;
+    if(S.canTalk)$('rm-talk').onclick=function(){
       RM.talking=true;rmBar();
       tkSet('🎤 جاري فتح المايك... اسمح للمتصفح باستخدامه');
       tkStart(RM.sid);
@@ -4428,7 +4437,7 @@ function liveRoom(sid,name){
   document.body.appendChild(o);lockScroll();
   RM={sid:sid,talking:false};
   rmBar();
-  tkSet(S.recAdmin?'اضغط «تحدث» وصوتك يطلع داخل الروم. الأفضل تستخدم سماعة.':'');
+  tkSet(S.canTalk?'اضغط «تحدث» وصوتك يطلع داخل الروم. الأفضل تستخدم سماعة.':'');
   var a=$('lv-a');
   LV={sid:sid,a:a,timer:null,t2:null,errs:0};
   var st=function(t){if(!LV||LV.a!==a)return;var e=$('lv-st');if(e)e.textContent=t;};
@@ -4441,11 +4450,11 @@ function liveRoom(sid,name){
     try{
       LV.raw=lvRaw(sid,st,function(why){
         if(!LV||LV.a!==a)return;
-        if(why==='ended'){st('⚫ انتهى البث (الجلسة خلصت)');return;}
+        if(why==='ended'){st('⏳ الجلسة انتهت — أنتظر الجلسة الجديدة...');LV.following=true;follow();return;}
         LV.rawErr++;
         if(LV.rawErr<=5){st('⚠️ انقطع البث — جاري إعادة الاتصال...');setTimeout(startRaw,800);}
         else{canRaw=false;a.style.display='';st('⚠️ تعذّر البث السريع — أستخدم الطريقة العادية');conn();}
-      },function(){if(!LV||LV.a!==a)return;LV.rawErr=0;st('🔴 مباشر الحين');});
+      },function(){if(!LV||LV.a!==a)return;LV.rawErr=0;st('🔴 مباشر الحين');},function(){if(!LV||LV.a!==a)return;st('🟢 متصل — بانتظار أحد يتكلم');});
       var chk=function(){var pb=$('lv-play');if(!pb||!LV||!LV.raw)return;pb.style.display=(LV.raw.ctx.state==='running')?'none':'';};
       setTimeout(chk,400);
       var pb=$('lv-play');if(pb)pb.onclick=function(){try{LV.raw.ctx.resume();}catch(e){}setTimeout(chk,300);};
@@ -4475,6 +4484,21 @@ function liveRoom(sid,name){
       if(r!==a.playbackRate)a.playbackRate=r;
     }catch(e){}
   },400);
+  var follow=async function(){
+    if(!LV||LV.a!==a||LV.fbusy||!LV.chId)return;
+    LV.fbusy=true;
+    try{
+      var l=await api('/api/rec/live');
+      var n=(l.sessions||[]).filter(function(x){return x.sid!==sid&&x.chId===LV.chId;})[0];
+      if(n&&LV&&LV.a===a){
+        if(TK)tkStop('الجلسة تجددت — اضغط «تحدث» من جديد',true);
+        sid=n.sid;LV.sid=n.sid;if(RM)RM.sid=n.sid;LV.following=false;LV.rawErr=0;
+        st('⏳ جاري الاتصال بالجلسة الجديدة...');
+        conn();
+      }
+    }catch(e){}
+    if(LV&&LV.a===a)LV.fbusy=false;
+  };
   conn();
   var poll=async function(){
     if(!LV||LV.sid!==sid)return;
@@ -4483,7 +4507,8 @@ function liveRoom(sid,name){
       var j=await api('/api/rec/live/'+encodeURIComponent(sid)+'/info');
       var w=$('lv-who');if(!w)return;
       w.innerHTML=j.people.length?j.people.map(rmCard).join(''):'<div class="muted center" style="grid-column:1/-1;padding:40px 0">ما فيه أحد بالروم</div>';
-      if(j.ended)st('⚫ انتهت هذي الجلسة');
+      if(j.chId)LV.chId=j.chId;
+      if(j.ended||LV.following){if(j.ended&&!LV.following)st('⏳ الجلسة انتهت — أنتظر الجلسة الجديدة...');await follow();}
     }catch(e){}
   };
   poll();
@@ -4584,7 +4609,7 @@ function liveRefresh(d){
 /* ── تشغيل ── */
 (async function(){
   try{
-    var me=await api('/api/me');S.presence=me.presence;S.level=me.user.level||'view';S.meId=me.user.id;S.recAdmin=!!me.recAdmin;S.logDel=!!me.logDel;S.danger=!!me.danger;
+    var me=await api('/api/me');S.presence=me.presence;S.level=me.user.level||'view';S.meId=me.user.id;S.recAdmin=!!me.recAdmin;S.canTalk=!!me.canTalk;S.logDel=!!me.logDel;S.danger=!!me.danger;
     $('uchip').innerHTML='<img src="'+esc(me.user.avatar)+'" alt=""><span>'+esc(me.user.tag)+'</span><a class="btn sm gray" href="/auth/logout">خروج</a>';
     buildNav();render();
     loadNotices();loadTasks();startUI();
@@ -4612,7 +4637,7 @@ function liveRefresh(d){
       });
       es.addEventListener('access',function(e){
         try{var d=JSON.parse(e.data);
-          if(d.level&&d.level!==S.level){S.level=d.level;if(S.page==='members'&&d.level!=='full'&&d.level!=='mgr')S.page='logs';closeModal();buildNav();render();toast(d.level==='full'?'تمت ترقيتك — صارت عندك صلاحية التعديل':d.level==='mgr'?'صرت مسؤول أفراد الأمن السيبراني — انفتحت لك صفحة الأعضاء':'تغيّرت صلاحيتك إلى عرض فقط');if(d.level==='full')loadNotices();}
+          if(d.level&&d.level!==S.level){S.level=d.level;S.canTalk=!!S.recAdmin||d.level==='full';if(S.page==='members'&&d.level!=='full'&&d.level!=='mgr')S.page='logs';closeModal();buildNav();render();toast(d.level==='full'?'تمت ترقيتك — صارت عندك صلاحية التعديل':d.level==='mgr'?'صرت مسؤول أفراد الأمن السيبراني — انفتحت لك صفحة الأعضاء':'تغيّرت صلاحيتك إلى عرض فقط');if(d.level==='full')loadNotices();}
         }catch(x){}
       });
     }catch(e){}
