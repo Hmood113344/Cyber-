@@ -18,6 +18,8 @@ const CONFIG = {
     DISCORD_CALLBACK_URL: process.env.DISCORD_CALLBACK_URL || "",   // مثال: https://xxx.com/auth/discord/callback
     MONGO_URI: process.env.MONGO_URI || "",
     VOICE_MONGO_URI: process.env.VOICE_MONGO_URI || "",   // اختياري: رابط القاعدة الثانية للتسجيلات الصوتية (لازم نفس اللي في البوت)
+    VOICE_MONGO_URI_2: process.env.VOICE_MONGO_URI_2 || "",   // اختياري: قاعدة التسجيلات الاحتياطية (لازم نفس اللي في البوت وبنفس الترتيب)
+    VOICE_MONGO_URI_3: process.env.VOICE_MONGO_URI_3 || "",
     SESSION_SECRET: process.env.SESSION_SECRET || "غيّر_هذا_السر_2026",
     // اختياري: لو عنوان الاستضافة محظور من ديسكورد (Cloudflare 1015) مرّر طلبات ديسكورد عبر Cloudflare Worker (ملف discord-proxy-worker.js)
     DISCORD_API_BASE: (process.env.DISCORD_API_BASE || "https://discord.com/api").replace(/\/+$/, ""),   // مثال: https://xxxx.workers.dev/api
@@ -35,11 +37,14 @@ mongoose.connect(CONFIG.MONGO_URI)
     .catch(err => console.log("❌ MongoDB error:", err));
 
 // قاعدة التسجيلات الصوتية (قاعدة ثانية مستقلة) — لو VOICE_MONGO_URI فاضي تنحفظ بنفس القاعدة الرئيسية مثل قبل
-const VOICE_CONN = CONFIG.VOICE_MONGO_URI ? mongoose.createConnection(CONFIG.VOICE_MONGO_URI) : mongoose.connection;
-if (CONFIG.VOICE_MONGO_URI) {
-    VOICE_CONN.on("connected", () => console.log("✅ MongoDB (التسجيلات الصوتية) connected"));
-    VOICE_CONN.on("error", err => console.log("❌ MongoDB (التسجيلات الصوتية) error:", err.message || err));
-}
+// 🗄️ ويدعم قواعد احتياطية (VOICE_MONGO_URI_2 / _3): الموقع يقرأ من كل القواعد، والبوت هو اللي يحوّل بينها
+const VOICE_URIS = [CONFIG.VOICE_MONGO_URI, CONFIG.VOICE_MONGO_URI_2, CONFIG.VOICE_MONGO_URI_3].map(x => String(x || "").trim()).filter(Boolean);
+const VOICE_CONNS = VOICE_URIS.length ? VOICE_URIS.map((u, i) => {
+    const c = mongoose.createConnection(u);
+    c.on("connected", () => console.log("✅ MongoDB (التسجيلات الصوتية #" + (i + 1) + ") connected"));
+    c.on("error", err => console.log("❌ MongoDB (التسجيلات الصوتية #" + (i + 1) + ") error:", err.message || err));
+    return c;
+}) : [mongoose.connection];
 
 const EventSchema = new mongoose.Schema({
     kind: { type: String, default: "normal", index: true },     // normal | suspicious
@@ -129,32 +134,67 @@ const WatchReq = mongoose.model("CyberWatchReq", new mongoose.Schema({
     createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
 }));
 // تسجيل الروم الصوتي: البوت يكتب الجلسات والقطع الصوتية، والموقع يقرأها (نفس التعريف بالضبط بملف البوت)
-const VoiceSess = VOICE_CONN.model("CyberVoiceSess", new mongoose.Schema({
-    sid: { type: String, unique: true }, chId: String, chName: String,
-    startedAt: Date, endedAt: { type: Date, default: null }, lastAt: Date,
-    mime: { type: String, default: "audio/ogg; codecs=opus" },
-    chunks: { type: Number, default: 0 }, bytes: { type: Number, default: 0 },
-    stays: { type: [mongoose.Schema.Types.Mixed], default: [] },
-    speech: { type: [mongoose.Schema.Types.Mixed], default: [] }, speechN: { type: Number, default: 0 },
-    mutes: { type: [mongoose.Schema.Types.Mixed], default: [] },
-    pkts: { type: Number, default: 0 }, decErr: { type: String, default: null },
-    dbg: { type: String, default: null }, dep: { type: String, default: null },
-    tracks: { type: mongoose.Schema.Types.Mixed, default: {} },
-    createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
-}, { minimize: false }));
-const VoiceChunkSchema = new mongoose.Schema({
-    sid: String, uid: { type: String, default: null }, seq: Number, data: Buffer,
-    createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
-});
-VoiceChunkSchema.index({ sid: 1, seq: 1 });
-VoiceChunkSchema.index({ sid: 1, uid: 1, seq: 1 });
-const VoiceChunk = VOICE_CONN.model("CyberVoiceChunk", VoiceChunkSchema);
-// ⚡ قناة البث المباشر (نفس جدول البوت): قطع صغيرة كل 60ms تنحذف تلقائياً بعد دقيقة
-const LiveChunk = VOICE_CONN.model("CyberLiveChunk", (() => {
-    const sc = new mongoose.Schema({ sid: String, seq: Number, data: Buffer, createdAt: { type: Date, default: Date.now, expires: 60 } }, { minimize: false });
-    sc.index({ sid: 1, seq: 1 });
-    return sc;
-})());
+function vdbModels(conn) {
+    const Sess = conn.model("CyberVoiceSess", new mongoose.Schema({
+        sid: { type: String, unique: true }, chId: String, chName: String,
+        startedAt: Date, endedAt: { type: Date, default: null }, lastAt: Date,
+        mime: { type: String, default: "audio/ogg; codecs=opus" },
+        chunks: { type: Number, default: 0 }, bytes: { type: Number, default: 0 },
+        stays: { type: [mongoose.Schema.Types.Mixed], default: [] },
+        speech: { type: [mongoose.Schema.Types.Mixed], default: [] }, speechN: { type: Number, default: 0 },
+        mutes: { type: [mongoose.Schema.Types.Mixed], default: [] },
+        pkts: { type: Number, default: 0 }, decErr: { type: String, default: null },
+        dbg: { type: String, default: null }, dep: { type: String, default: null },
+        tracks: { type: mongoose.Schema.Types.Mixed, default: {} },
+        createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
+    }, { minimize: false }));
+    const ChunkSchema = new mongoose.Schema({
+        sid: String, uid: { type: String, default: null }, seq: Number, data: Buffer,
+        createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
+    });
+    ChunkSchema.index({ sid: 1, seq: 1 });
+    ChunkSchema.index({ sid: 1, uid: 1, seq: 1 });
+    const Chunk = conn.model("CyberVoiceChunk", ChunkSchema);
+    // ⚡ قناة البث المباشر (نفس جدول البوت): قطع صغيرة كل 60ms تنحذف تلقائياً بعد دقيقة
+    const Live = conn.model("CyberLiveChunk", (() => {
+        const sc = new mongoose.Schema({ sid: String, seq: Number, data: Buffer, createdAt: { type: Date, default: Date.now, expires: 60 } }, { minimize: false });
+        sc.index({ sid: 1, seq: 1 });
+        return sc;
+    })());
+    return { Sess, Chunk, Live };
+}
+const VDBS = VOICE_CONNS.map((conn, i) => ({ i, conn, ...vdbModels(conn) }));
+const vdbSidMap = new Map();   // sid → رقم القاعدة اللي فيها الجلسة (كاش)
+// يدوّر على الجلسة بكل القواعد (الجلسة كلها بقاعدة وحدة) ويرجع { d, db }
+async function vFindSess(sid, select, extra) {
+    const order = [];
+    const hit = vdbSidMap.get(sid);
+    if (hit != null && VDBS[hit]) order.push(VDBS[hit]);
+    for (const db of VDBS) if (!order.includes(db)) order.push(db);
+    for (const db of order) {
+        try {
+            let q = db.Sess.findOne({ sid, ...(extra || {}) });
+            if (select) q = q.select(select);
+            const d = await q.lean();
+            if (d) { vdbSidMap.set(sid, db.i); if (vdbSidMap.size > 500) vdbSidMap.delete(vdbSidMap.keys().next().value); return { d, db }; }
+        } catch (e) { /* قاعدة ما ردت — نكمل على اللي بعدها */ }
+    }
+    return null;
+}
+// قائمة من كل القواعد مدموجة (مرتبة بالأحدث)
+async function vListSess(filter, select, limit) {
+    const parts = await Promise.all(VDBS.map(db => db.Sess.find(filter).sort({ startedAt: -1 }).limit(limit).select(select).lean().then(r => { r.forEach(x => vdbSidMap.set(x.sid, db.i)); return r; }).catch(() => [])));
+    return parts.flat().sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()).slice(0, limit);
+}
+// القاعدة الفعّالة حالياً (اللي البوت يكتب فيها) — البوت يحفظها بالقاعدة الرئيسية
+let vdbActiveCache = { i: 0, t: 0 };
+async function vdbActive() {
+    if (Date.now() - vdbActiveCache.t < 20000) return VDBS[vdbActiveCache.i];
+    let i = 0;
+    try { const st = await StatMeta.findById("voiceDbState").lean(); if (st && st.value) { const o = JSON.parse(st.value); if (Number.isInteger(o.active) && VDBS[o.active]) i = o.active; } } catch {}
+    vdbActiveCache = { i, t: Date.now() };
+    return VDBS[i];
+}
 const binBin = x => { if (Buffer.isBuffer(x)) return x; if (x && x.buffer) { const b = Buffer.from(x.buffer); return typeof x.position === "number" && x.position < b.length ? b.subarray(0, x.position) : b; } return Buffer.from(x || []); };
 
 // إشعارات القيادة (من عضو عن عملية مشبوهة، أو من مسؤول الأفراد عن عضو) — تظهر منبثقة للقائد والنائب وتوصلهم بالخاص
@@ -666,11 +706,11 @@ function remuxOgg(buf) {
 }
 
 const voiceCache = new Map();
-async function voiceBuffer(sid, ended, uid) {
+async function voiceBuffer(sid, ended, uid, db) {
     const ck = sid + "|" + (uid || "");
     const c = voiceCache.get(ck);
     if (c && (ended ? (c.ended && Date.now() - c.t < 10 * 60 * 1000) : Date.now() - c.t < 2000)) return c.buf;
-    const parts = await VoiceChunk.find({ sid, uid: uid || null }).sort({ seq: 1 }).select("data").lean();
+    const parts = await db.Chunk.find({ sid, uid: uid || null }).sort({ seq: 1 }).select("data").lean();
     let buf = Buffer.concat(parts.map(x => binOf(x.data)));
     const rm = buf.length ? remuxOgg(buf) : null;      // ستريم واحد نظيف بأوقات صحيحة → التقديم/التأخير يمشي صح
     if (rm && rm.length) buf = rm;
@@ -683,7 +723,8 @@ async function voiceBuffer(sid, ended, uid) {
 app.get("/api/voice/:sid", auth, full, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).json({ error: "تسجيل غير صحيح" });
-    const d = await VoiceSess.findOne({ sid }).lean();
+    const fs_ = await vFindSess(sid);
+    const d = fs_ && fs_.d;
     if (!d) return res.status(404).json({ error: "التسجيل غير موجود (انحذف أو انتهت مدة حفظه)" });
     const live = !d.endedAt && d.lastAt && Date.now() - new Date(d.lastAt).getTime() < 120000;
     res.json({ session: {
@@ -698,11 +739,12 @@ app.get("/api/voice/:sid", auth, full, wrap(async (req, res) => {
 app.get("/api/voice/:sid/audio", auth, full, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).end();
-    const d = await VoiceSess.findOne({ sid }).select("endedAt").lean();
+    const fs_ = await vFindSess(sid, "endedAt");
+    const d = fs_ && fs_.d;
     if (!d) return res.status(404).end();
     const uidq = String(req.query.u || "");
     if (uidq && !/^\d{5,25}$/.test(uidq)) return res.status(400).end();
-    const buf = await voiceBuffer(sid, !!d.endedAt, uidq || null);
+    const buf = await voiceBuffer(sid, !!d.endedAt, uidq || null, fs_.db);
     if (!buf.length) return res.status(404).end();
     const total = buf.length;
     res.set({ "Content-Type": "audio/ogg", "Accept-Ranges": "bytes", "Cache-Control": d.endedAt ? "private, max-age=300" : "no-store" });
@@ -1198,14 +1240,13 @@ app.post("/api/rec/:id/channel", auth, recAdmin, wrap(async (req, res) => {
 
 // ── استماع مباشر لبوت التسجيل: الجلسات الجارية الحين + معلومات الروم + بث الصوت الحي ──
 app.get("/api/rec/live", auth, wrap(async (req, res) => {
-    const list = await VoiceSess.find({ endedAt: null, startedAt: { $gte: new Date(Date.now() - 12 * 3600 * 1000) } })
-        .sort({ startedAt: -1 }).limit(20).select("sid chId chName startedAt lastAt").lean();
+    const list = await vListSess({ endedAt: null, startedAt: { $gte: new Date(Date.now() - 12 * 3600 * 1000) } }, "sid chId chName startedAt lastAt", 20);
     res.json({ sessions: list.map(d => ({ sid: d.sid, chId: d.chId || null, chName: d.chName || "", startedAt: new Date(d.startedAt).getTime(), lastAt: d.lastAt ? new Date(d.lastAt).getTime() : null })) });
 }));
 app.get("/api/rec/sessions", auth, wrap(async (req, res) => {
     const isFull = req.session.user.level === "full";
     const q = { startedAt: { $gte: new Date(Date.now() - 7 * 864e5) } };
-    const list = await VoiceSess.find(q).sort({ startedAt: -1 }).limit(60).select("sid chName startedAt endedAt lastAt chunks stays").lean();
+    const list = await vListSess(q, "sid chName startedAt endedAt lastAt chunks stays", 60);
     const now = Date.now();
     const out = list.map(d => {
         const live = !d.endedAt && d.lastAt && now - new Date(d.lastAt).getTime() < 180000;
@@ -1218,7 +1259,8 @@ app.get("/api/rec/sessions", auth, wrap(async (req, res) => {
 app.get("/api/rec/live/:sid/info", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).json({ error: "جلسة غير صحيحة" });
-    const d = await VoiceSess.findOne({ sid }).select("chId chName startedAt endedAt lastAt stays speech mutes").lean();
+    const fs_ = await vFindSess(sid, "chId chName startedAt endedAt lastAt stays speech mutes");
+    const d = fs_ && fs_.d;
     if (!d) return res.status(404).json({ error: "الجلسة غير موجودة" });
     const now = Date.now(), last = {}, people = {};
     (d.speech || []).forEach(e => { if (Array.isArray(e) && e.length >= 3) { const u = String(e[0]), t = Number(e[2]); if (!last[u] || t >= last[u].t) last[u] = { on: e[1] === 1, t }; } });
@@ -1242,7 +1284,9 @@ app.get("/api/rec/live/:sid/info", auth, wrap(async (req, res) => {
 app.get("/api/rec/live/:sid/raw", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).end();
-    if (!(await VoiceSess.findOne({ sid }).select("_id").lean())) return res.status(404).end();
+    const fs_ = await vFindSess(sid, "_id");
+    if (!fs_) return res.status(404).end();
+    const db = fs_.db;
     res.status(200).set({ "Content-Type": "application/octet-stream", "Cache-Control": "no-store, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     res.flushHeaders?.();
     try { req.socket.setNoDelay(true); req.socket.setTimeout(0); } catch { }
@@ -1252,11 +1296,11 @@ app.get("/api/rec/live/:sid/raw", auth, wrap(async (req, res) => {
     req.on("close", cleanup);
     write(Buffer.from([0, 0]));   // نبضة فورية: المتصفح يعرف إن الاتصال انفتح (وتكسر أي تخزين مؤقت بالاستضافة)
     try {   // نبدأ من الحاضر دائماً (ما نرجع للكلام القديم)
-        const lt = await LiveChunk.findOne({ sid }).sort({ seq: -1 }).select("seq").lean();
+        const lt = await db.Live.findOne({ sid }).sort({ seq: -1 }).select("seq").lean();
         last = lt ? lt.seq : -1;
     } catch { }
     try {
-        cs = LiveChunk.watch([{ $match: { operationType: "insert", "fullDocument.sid": sid } }]);
+        cs = db.Live.watch([{ $match: { operationType: "insert", "fullDocument.sid": sid } }]);
         csOk = true;
         cs.on("change", ev => { const d = ev && ev.fullDocument; if (d && d.seq > last) { last = d.seq; write(binBin(d.data)); } });
         cs.on("error", () => { csOk = false; });
@@ -1268,12 +1312,12 @@ app.get("/api/rec/live/:sid/raw", auth, wrap(async (req, res) => {
             const now = Date.now();
             if (now - lastPoll >= (csOk ? 400 : 60)) {   // فحص احتياطي (يلقط أي قطعة ضاعت، أو هو الأساس لو الـchange stream ما اشتغل)
                 lastPoll = now;
-                const parts = await LiveChunk.find({ sid, seq: { $gt: last } }).sort({ seq: 1 }).limit(200).select("data seq").lean();
+                const parts = await db.Live.find({ sid, seq: { $gt: last } }).sort({ seq: 1 }).limit(200).select("data seq").lean();
                 for (const c of parts) { if (c.seq > last) { last = c.seq; write(binBin(c.data)); } }
             }
             if (Date.now() - lastSend > 2000) write(Buffer.from([0, 0]));   // نبضة تبقي الاتصال حي
             if (++tick % 40 === 0) {
-                const sd = await VoiceSess.findOne({ sid }).select("endedAt").lean();
+                const sd = await db.Sess.findOne({ sid }).select("endedAt").lean();
                 if (!sd || sd.endedAt) { ended = true; break; }
             }
         } catch (e) { console.error("rec live raw:", e.message); }
@@ -1287,7 +1331,9 @@ app.get("/api/rec/live/:sid/raw", auth, wrap(async (req, res) => {
 app.get("/api/rec/live/:sid/stream", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).end();
-    if (!(await VoiceSess.findOne({ sid }).select("_id").lean())) return res.status(404).end();
+    const fs_ = await vFindSess(sid, "_id");
+    if (!fs_) return res.status(404).end();
+    const db = fs_.db;
     res.status(200).set({ "Content-Type": "audio/ogg", "Cache-Control": "no-store, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     res.flushHeaders?.();
     try { req.socket.setNoDelay(true); req.socket.setTimeout(0); } catch { }
@@ -1299,16 +1345,16 @@ app.get("/api/rec/live/:sid/stream", auth, wrap(async (req, res) => {
     while (!closed && Date.now() - begin < 6 * 3600 * 1000) {
         try {
             if (!w) {   // الهيدر من أول قطعة بالجلسة
-                const f = await VoiceChunk.findOne({ sid, uid: null }).sort({ seq: 1 }).select("data").lean();
+                const f = await db.Chunk.findOne({ sid, uid: null }).sort({ seq: 1 }).select("data").lean();
                 if (f) { const hr = new OggOpusReader(); hr.push(binOf(f.data)); if (hr.head) { w = new OggOpusWriter(hr.head); res.write(w.headers()); t0 = Date.now(); } }
             }
             if (w) {
                 // نبدأ دائماً من الحاضر (ما نرجع للكلام القديم أبداً — هذا اللي كان يسبب تكرار الكلام)، وبعدها نكمل من آخر قطعة وصلت
                 if (lastSeq == null) {
-                    const lt = await VoiceChunk.findOne({ sid, uid: null }).sort({ seq: -1 }).select("seq").lean();
+                    const lt = await db.Chunk.findOne({ sid, uid: null }).sort({ seq: -1 }).select("seq").lean();
                     lastSeq = lt ? lt.seq : -1;
                 }
-                const parts = await VoiceChunk.find({ sid, uid: null, seq: { $gt: lastSeq } }).sort({ seq: 1 }).select("data seq").lean();
+                const parts = await db.Chunk.find({ sid, uid: null, seq: { $gt: lastSeq } }).sort({ seq: 1 }).select("data seq").lean();
                 if (parts.length) {
                     lastSeq = parts[parts.length - 1].seq;
                     const pk = [];
@@ -1327,7 +1373,7 @@ app.get("/api/rec/live/:sid/stream", auth, wrap(async (req, res) => {
                 if (lag >= 100) { const n = Math.floor(lag / 20); res.write(w.audio(Array(n).fill(SILENCE_PKT))); sentMs += n * 20; }
             }
             if (++tick % 8 === 0) {
-                const sd = await VoiceSess.findOne({ sid }).select("endedAt").lean();
+                const sd = await db.Sess.findOne({ sid }).select("endedAt").lean();
                 if (!sd || (sd.endedAt && Date.now() - lastData > 4000) || Date.now() - lastData > 30 * 60 * 1000) break;
             }
         } catch (e) { console.error("rec live stream:", e.message); }
@@ -1361,7 +1407,8 @@ const talkTid = req => { const t = String(req.query.tid || ""); return /^[a-f0-9
 app.post("/api/rec/talk/:sid/start", auth, talkOnly, wrap(async (req, res) => {
     const sid = talkSid(req);
     if (!sid) return res.status(400).json({ error: "جلسة غير صحيحة" });
-    const s = await VoiceSess.findOne({ sid, endedAt: null }).select("_id").lean();
+    const fsT = await vFindSess(sid, "_id", { endedAt: null });
+    const s = fsT && fsT.d;
     if (!s) return res.status(404).json({ error: "الجلسة انتهت — ما فيه أحد بالروم" });
     if (!(await botAlive())) return res.status(503).json({ error: "البوت غير متصل حالياً" });
     const tid = crypto.randomBytes(6).toString("hex");
@@ -1753,9 +1800,13 @@ async function healRecEvents() {
                 const t = new Date(e.createdAt).getTime(), uid = e.actorId;
                 if (!uid) continue;
                 // 1) جلسة حقيقية موجودة وقت العملية؟
-                const real = await VoiceSess.findOne({
-                    startedAt: { $lte: new Date(t + 120000) }, $or: [{ endedAt: null }, { endedAt: { $gte: new Date(t - 120000) } }], "stays.uid": uid,
-                }).sort({ startedAt: -1 }).select("sid").lean();
+                let real = null;
+                for (const vdb of VDBS) {
+                    real = await vdb.Sess.findOne({
+                        startedAt: { $lte: new Date(t + 120000) }, $or: [{ endedAt: null }, { endedAt: { $gte: new Date(t - 120000) } }], "stays.uid": uid,
+                    }).sort({ startedAt: -1 }).select("sid").lean().catch(() => null);
+                    if (real) break;
+                }
                 if (real) { await Event.updateOne({ _id: e._id }, { $set: { "data.sid": real.sid } }); fixed++; continue; }
                 // 2) ما فيه جلسة: نستنى 3 دقايق (يمكن البوت يتأخر) وبعدها نبني جلسة توضيحية من عمليات الدخول/الخروج
                 if (now - t < 180000) continue;
@@ -1772,7 +1823,7 @@ async function healRecEvents() {
                 }
                 const sid = "meta-" + Math.min(tin, tout) + "-" + uid;
                 const rm = /الروم:\s*([^\n]+)/.exec(String(e.details || ""));
-                await VoiceSess.updateOne({ sid }, { $setOnInsert: {
+                await (await vdbActive()).Sess.updateOne({ sid }, { $setOnInsert: {
                     sid, chId: null, chName: rm ? rm[1].trim() : "الروم المسجّل", startedAt: new Date(tin), endedAt: new Date(tout), lastAt: new Date(tout),
                     chunks: 0, bytes: 0, pkts: 0, speech: [], speechN: 0, tracks: {},
                     stays: [{ uid, name: e.actorTag || uid, tag: e.actorTag || uid, avatar: null, start: tin, end: tout }],
