@@ -1229,6 +1229,14 @@ app.post("/api/rec/:id/dist", auth, recAdmin, wrap(async (req, res) => {
     await panelLog(req, on ? "إدخال بوت تسجيل بالتوزيع" : "إخراج بوت تسجيل من التوزيع", "المعرّف: " + id);
     res.json({ ok: true, on });
 }));
+app.post("/api/rec/:id/ops", auth, recAdmin, wrap(async (req, res) => {
+    const id = String(req.params.id || "");
+    if (!/^[\w-]{1,40}$/.test(id)) return res.status(400).json({ error: "معرّف غير صحيح" });
+    const on = !!(req.body && req.body.on);
+    await callRecBot("rec_ops", { id, on, ...recWho(req) }, 90000);
+    await panelLog(req, on ? "تعيين بوت مركز العمليات" : "إلغاء بوت مركز العمليات", "المعرّف: " + id);
+    res.json({ ok: true, on });
+}));
 app.post("/api/rec/:id/channel", auth, recAdmin, wrap(async (req, res) => {
     const id = String(req.params.id || ""), chId = String((req.body && req.body.chId) || "");
     if (!/^[\w-]{1,40}$/.test(id)) return res.status(400).json({ error: "معرّف غير صحيح" });
@@ -3921,7 +3929,7 @@ async function dismissMember(id,name){
 }
 
 /* ══ بوت تسجيل الرومات (لصاحب الصفحة فقط) ══ */
-var REC_ST={recording:'🔴 يسجّل الآن',live:'🟢 شغّال — ينتظر أحد يدخل الروم',starting:'🟡 جاري التشغيل...',error:'❌ فيه مشكلة',off:'⚫ متوقف',paused:'⏸️ موقوف — ما يسجّل'};
+var REC_ST={recording:'🔴 يسجّل الآن',live:'🟢 شغّال — ينتظر أحد يدخل الروم',starting:'🟡 جاري التشغيل...',error:'❌ فيه مشكلة',off:'⚫ متوقف',paused:'⏸️ موقوف — ما يسجّل',ops:'📻 مركز العمليات الذكي — شغّال بالتردد'};
 async function pgRec(){
   $('main').innerHTML='<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="margin:0">🎙️ بوت تسجيل الرومات</h2><button class="btn" id="recNew">➕ إنشاء بوت</button></div>'
     +'<div class="muted" style="font-size:12px;margin-bottom:10px">البوت يدخل الروم أول ما يدخله أحد ويسجّل الصوت، ويطلع باللوق زر «التسجيل التوضيحي» لكل جلسة.</div><div id="recbox"><div class="card center muted">جاري التحميل...</div></div>';
@@ -3929,6 +3937,8 @@ async function pgRec(){
   $('main').onclick=function(ev){
     var pz=ev.target.closest('[data-recpause]');
     if(pz){recPause(pz.getAttribute('data-recpause'),pz.getAttribute('data-to')==='1');return;}
+    var oz=ev.target.closest('[data-recops]');
+    if(oz){recOps(oz.getAttribute('data-recops'),oz.getAttribute('data-to')==='1');return;}
     var dz=ev.target.closest('[data-recdist]');
     if(dz){recDist(dz.getAttribute('data-recdist'),dz.getAttribute('data-to')==='1');return;}
     var cz=ev.target.closest('[data-recchan]');
@@ -3960,15 +3970,16 @@ async function recLoad(){
       var title=main?'🤖 البوت الأساسي'+(b.botTag?' — '+esc(b.botTag):''):'🤖 '+esc(b.botTag||b.id);
       var kind=main?(b.isDefault?'الروم الافتراضي':'روم مختار من الموقع'):'بوت بتوكن';
       return '<div class="card'+(ls?' clk':'')+'"'+(ls?' data-reclive="'+esc(ls.sid)+'" data-chn="'+esc(b.chName||ls.chName||'')+'"':'')+'><div class="bot">'+(b.avatar?'<img src="'+esc(b.avatar)+'" alt="">':'')
-        +'<div style="flex:1;min-width:200px"><div class="log-title">'+title+' <span class="badge low">'+kind+'</span>'+(b.pinned?' <span class="badge low">📌 خارج التوزيع</span>':'')+'</div>'
+        +'<div style="flex:1;min-width:200px"><div class="log-title">'+title+' <span class="badge low">'+kind+'</span>'+(b.ops?' <span class="badge low">📻 مركز عمليات</span>':(b.pinned?' <span class="badge low">📌 خارج التوزيع</span>':''))+'</div>'
         +'<div class="log-meta">🎙️ الروم: '+(b.chName?esc(b.chName):'<span class="muted">غير موجود</span>')+'</div>'
         +'<div class="log-meta">'+st+'</div>'
         +(b.error?'<div class="log-meta" style="color:#f87171">'+esc(b.error)+'</div>':'')
         +(b.createdBy?'<div class="log-meta">👤 أنشأه: '+esc(b.createdBy)+'</div>':'')
         +(ls?'<div class="log-meta" style="color:#f87171">🔴 يسجّل الحين — اضغط على البوت للاستماع المباشر</div>':'')+'</div>'
         +(ls?'<button class="btn sm" data-reclive="'+esc(ls.sid)+'" data-chn="'+esc(b.chName||ls.chName||'')+'">🎧 استمع مباشر</button>':'')
-        +'<button class="btn sm gray" data-recpause="'+esc(b.id)+'" data-to="'+(paused?'0':'1')+'">'+(paused?'▶️ تشغيل':'⏸️ إيقاف')+'</button>'
-        +'<button class="btn sm gray" data-recdist="'+esc(b.id)+'" data-to="'+(b.pinned?'1':'0')+'">🔀 التوزيع: '+(b.pinned?'مطفي':'شغّال')+'</button>'
+        +(b.ops?'':'<button class="btn sm gray" data-recpause="'+esc(b.id)+'" data-to="'+(paused?'0':'1')+'">'+(paused?'▶️ تشغيل':'⏸️ إيقاف')+'</button>')
+        +(b.ops?'':'<button class="btn sm gray" data-recdist="'+esc(b.id)+'" data-to="'+(b.pinned?'1':'0')+'">🔀 التوزيع: '+(b.pinned?'مطفي':'شغّال')+'</button>')
+        +'<button class="btn sm'+(b.ops?'':' gray')+'" data-recops="'+esc(b.id)+'" data-to="'+(b.ops?'0':'1')+'">📻 بوت مركز العمليات: '+(b.ops?'شغّال':'مطفي')+'</button>'
         +'<button class="btn sm" data-recchan="'+esc(b.id)+'" data-chid="'+esc(b.chId||'')+'">🎙️ تعيين شات محدد</button>'
         +((main&&b.isDefault)?'':'<button class="btn sm danger" data-recdel="'+esc(b.id)+'" data-main="'+(main?'1':'0')+'">'+(main?'↩️ رجّعه للافتراضي':'🗑️ حذف')+'</button>')
         +'</div></div>';
@@ -3980,6 +3991,17 @@ function recPause(id,to){
   api('/api/rec/'+id+'/pause',{method:'POST',body:JSON.stringify({paused:to})})
     .then(function(){toast(to?'تم الإيقاف — ما راح يسجّل':'تم التشغيل');if(S.page==='rec')recLoad();})
     .catch(function(e){toast(e.message);});
+}
+function recOps(id,on){
+  if(on){modal('<h3 style="color:#60a5fa">📻 بوت مركز العمليات</h3><div class="muted" style="font-size:13px;line-height:1.8">هذا البوت يطلع من التسجيل ويصير مركز العمليات الذكي في الروم المعيّن له: يسمع كل عسكري، يرد على الإشارة والبلاغات، ويمنع مقاطعة البلاغات. عند دخول أحد يقول «دخل إلى التردد العسكري» ثم اسمه فقط، بدون ترحيب خاص. أي بوت ثاني كان مركز عمليات يرجع يسجّل عادي.</div><div class="row" style="justify-content:flex-start;gap:8px;margin-top:16px"><button class="btn" id="recOpsGo">تفعيل</button><button class="btn gray" onclick="closeModal()">إلغاء</button></div>');
+    $('recOpsGo').onclick=function(){var btn=this;btn.disabled=true;btn.textContent='جاري التنفيذ...';recOpsSend(id,true,function(){closeModal();},function(){btn.disabled=false;btn.textContent='تفعيل';});};
+    return;}
+  recOpsSend(id,false);
+}
+function recOpsSend(id,on,okCb,errCb){
+  api('/api/rec/'+id+'/ops',{method:'POST',body:JSON.stringify({on:on})})
+    .then(function(){if(okCb)okCb();toast(on?'تم — البوت صار مركز العمليات الذكي':'تم — البوت رجع يسجّل عادي');if(S.page==='rec')recLoad();})
+    .catch(function(e){toast(e.message);if(errCb)errCb();});
 }
 function recDist(id,on){
   api('/api/rec/'+id+'/dist',{method:'POST',body:JSON.stringify({on:on})})
