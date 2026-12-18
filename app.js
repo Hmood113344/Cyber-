@@ -583,7 +583,7 @@ app.get("/api/images/:id", auth, wrap(async (req, res) => {
     res.send(bin);
 }));
 
-// ── تسجيل الروم الصوتي: بيانات الجلسة + الصوت (للقائد والنائب فقط) ──
+// ── تسجيل الروم الصوتي: بيانات الجلسة + الصوت (لكل أعضاء اللوحة) ──
 // ══════════════════════════════════════════════════════════════════════════
 // Ogg Opus — قراءة وإعادة بناء الصوت (يصلّح التقديم/التأخير بالمشغّل + يغذّي البث المباشر)
 // ملف الصوت يجي من قطع متلصّقة (ممكن فيها أكثر من ستريم)، المتصفح ما يقدر يقدّم فيها بدقة،
@@ -720,7 +720,7 @@ async function voiceBuffer(sid, ended, uid, db) {
     }
     return buf;
 }
-app.get("/api/voice/:sid", auth, full, wrap(async (req, res) => {
+app.get("/api/voice/:sid", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).json({ error: "تسجيل غير صحيح" });
     const fs_ = await vFindSess(sid);
@@ -736,7 +736,7 @@ app.get("/api/voice/:sid", auth, full, wrap(async (req, res) => {
         mutes: (d.mutes || []).filter(e => Array.isArray(e) && e.length >= 3),
     } });
 }));
-app.get("/api/voice/:sid/audio", auth, full, wrap(async (req, res) => {
+app.get("/api/voice/:sid/audio", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
     if (!/^[\w-]{4,60}$/.test(sid)) return res.status(400).end();
     const fs_ = await vFindSess(sid, "endedAt");
@@ -1252,7 +1252,6 @@ app.get("/api/rec/live", auth, wrap(async (req, res) => {
     res.json({ sessions: list.map(d => ({ sid: d.sid, chId: d.chId || null, chName: d.chName || "", startedAt: new Date(d.startedAt).getTime(), lastAt: d.lastAt ? new Date(d.lastAt).getTime() : null })) });
 }));
 app.get("/api/rec/sessions", auth, wrap(async (req, res) => {
-    const isFull = req.session.user.level === "full";
     const q = { startedAt: { $gte: new Date(Date.now() - 7 * 864e5) } };
     const list = await vListSess(q, "sid chName startedAt endedAt lastAt chunks stays", 60);
     const now = Date.now();
@@ -1261,8 +1260,8 @@ app.get("/api/rec/sessions", auth, wrap(async (req, res) => {
         const uids = new Set(), inside = new Set();
         (d.stays || []).forEach(x => { if (x.bot) return; uids.add(String(x.uid)); if (!x.end) inside.add(String(x.uid)); });
         return { sid: d.sid, chName: d.chName || "", startedAt: new Date(d.startedAt).getTime(), endedAt: d.endedAt ? new Date(d.endedAt).getTime() : null, lastAt: d.lastAt ? new Date(d.lastAt).getTime() : null, live: !!live, users: live ? inside.size : uids.size, hasAudio: (d.chunks || 0) > 0 };
-    }).filter(x => x.live || (isFull && x.hasAudio));   // العضو العادي يشوف المباشر فقط، القائد والنائب يشوفون كل التسجيلات
-    res.json({ sessions: out, canPlay: isFull });
+    }).filter(x => x.live || x.hasAudio);   // كل الأعضاء يشوفون المباشر + التسجيلات المنتهية ويسمعونها
+    res.json({ sessions: out, canPlay: true });
 }));
 app.get("/api/rec/live/:sid/info", auth, wrap(async (req, res) => {
     const sid = String(req.params.sid || "");
@@ -2818,7 +2817,7 @@ function evRow(e){
   if(e.resolved&&e.resolvedBy)meta+=' &nbsp;•&nbsp; حلّها: '+esc(e.resolvedBy);
   var acts='';
   if(e.hasMsgs)acts+='<button class="btn sm gray" onclick="showMsgs(\''+e._id+'\')">📄 عرض الرسائل</button>';
-  if(e.data&&e.data.recRoom&&S.level==='full')acts+=e.data.sid?'<button class="btn sm" onclick="vrOpen(\''+e.data.sid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button>':'<span class="badge low">بدون تسجيل</span>';
+  if(e.data&&e.data.recRoom)acts+=e.data.sid?'<button class="btn sm" onclick="vrOpen(\''+e.data.sid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button>':'<span class="badge low">بدون تسجيل</span>';
   if(e.data&&e.data.watch){
     if(S.level==='full'){
       acts+='<button class="btn sm danger" data-id="'+e._id+'" onclick="watchPunish(this.dataset.id)">⚖️ العقوبة المناسبة</button>';
@@ -3002,7 +3001,7 @@ function drawEv(){
   var det=e.details?'<div class="card" style="margin:8px 0;padding:12px"><div class="muted" style="font-size:12px;margin-bottom:4px">📝 التفاصيل</div><div class="log-det">'+esc(e.details)+'</div></div>':'';
   var imgs=(e.images&&e.images.length)?'<div class="imgrow">'+e.images.map(function(im){return '<img src="/api/images/'+im.id+'" alt="" loading="lazy" onclick="showImg(\''+im.id+'\')">';}).join('')+'</div>':'';
   var msgs=e.hasMsgs?'<div style="margin-top:8px"><button class="btn sm gray" onclick="showMsgs(\''+e._id+'\')">📄 عرض الرسائل</button></div>':'';
-  var recb=(e.recRoom&&S.level==='full')?(e.recSid?'<div style="margin-top:8px"><button class="btn" onclick="vrOpen(\''+e.recSid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button></div>':'<div class="log-meta">⚠️ ما فيه تسجيل لهذي العملية</div>'):'';
+  var recb=(e.recRoom)?(e.recSid?'<div style="margin-top:8px"><button class="btn" onclick="vrOpen(\''+e.recSid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button></div>':'<div class="log-meta">⚠️ ما فيه تسجيل لهذي العملية</div>'):'';
   var ab='';
   if(sus){
     if(S.level==='full'){
