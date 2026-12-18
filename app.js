@@ -96,6 +96,16 @@ const MsgLog = mongoose.model("CyberMsgLog", new mongoose.Schema({
     at: { type: Date, index: true, expires: 60 * 60 * 24 * 5 },   // نحتفظ بالنسخة 5 أيام فقط
 }));
 const StatMeta = mongoose.model("CyberStatMeta", new mongoose.Schema({ _id: String, value: String }));
+// قائمة السب: الموقع (القائد/النائب) يديرها، والبوت يقرأها ويزيد العدّاد كل مرة تنقال الكلمة (نفس التعريف بملف البوت)
+const ProfWord = mongoose.model("CyberProfWord", new mongoose.Schema({
+    word: String, norm: { type: String, index: true }, enabled: { type: Boolean, default: true },
+    addedById: String, addedByTag: String, addedByAvatar: String, addedAt: { type: Date, default: Date.now },
+    count: { type: Number, default: 0 }, lastAt: Date, lastById: String, lastByTag: String, countSince: { type: Date, default: Date.now },
+}));
+// تطبيع الكلمة: يشيل التشكيل والتطويل ويوحّد الألف والياء والتاء المربوطة ويدمج الحروف المكررة (زقق = زق)
+const profNorm = t => String(t || "").toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/(.)\1+/gu, "$1").replace(/\s+/g, " ").trim();
 const WeekArchive = mongoose.model("CyberWeekArchive", new mongoose.Schema({
     _id: Number, start: String, end: String, total: Number, resolved: Number, unresolved: Number,
     byRule: mongoose.Schema.Types.Mixed, days: mongoose.Schema.Types.Mixed, savedAt: Date,
@@ -917,6 +927,7 @@ app.get("/api/events/:id/info", auth, wrap(async (req, res) => {
         images: (Array.isArray(d.images) ? d.images : []).filter(i => i && i.id).map(i => ({ id: String(i.id) })),
         hasMsgs: d.act === "bulk_delete" || d.act === "mass_msg_delete",
         recRoom: !!d.recRoom, recSid: d.recRoom && d.sid ? String(d.sid) : null,
+        prof: d.profanity ? { at: Number(d.at) || new Date(e.createdAt).getTime(), word: String(d.word || "").slice(0, 60) } : null,
         remedyLabel: e.remedy && e.remedy.label ? String(e.remedy.label) : null,
     } });
 }));
@@ -938,6 +949,57 @@ app.get("/api/events/:id/messages", auth, wrap(async (req, res) => {
 async function panelLog(req, title, details, extra = {}) {
     await LOGCAT({ cat: "panel", title, details, actorId: req.session.user.id, actorTag: req.session.user.tag, data: { act: "panel_action" }, ...extra });
 }
+
+// ── قائمة السب (للقائد والنائب فقط) ──
+app.get("/api/prof/words", auth, full, wrap(async (req, res) => {
+    const list = await ProfWord.find({}).sort({ count: -1, addedAt: -1 }).lean();
+    const st = await StatMeta.findById("profStt").lean().catch(() => null);
+    res.json({
+        words: list.map(w => ({ id: String(w._id), word: w.word, enabled: w.enabled !== false, count: w.count || 0, addedAt: w.addedAt, addedByTag: w.addedByTag || "—", lastAt: w.lastAt || null, lastByTag: w.lastByTag || null, countSince: w.countSince || w.addedAt })),
+        total: list.reduce((a, w) => a + (w.count || 0), 0), stt: st ? st.value : "unknown",
+    });
+}));
+app.post("/api/prof/words", auth, full, wrap(async (req, res) => {
+    const raw = String(req.body.words != null ? req.body.words : (req.body.word || ""));
+    const parts = [...new Set(raw.split(/[,،;؛\n\r]+/).map(x => x.trim()).filter(Boolean))].slice(0, 50);
+    if (!parts.length) return res.status(400).json({ error: "اكتب كلمة وحدة على الأقل" });
+    const me = req.session.user, added = [], skipped = [];
+    for (const w of parts) {
+        const norm = profNorm(w);
+        if (norm.length < 2 || norm.length > 40) { skipped.push(w); continue; }
+        if (await ProfWord.findOne({ norm }).lean()) { skipped.push(w); continue; }
+        await ProfWord.create({ word: w.slice(0, 40), norm, addedById: me.id, addedByTag: me.tag, addedByAvatar: me.avatar || null });
+        added.push(w);
+    }
+    if (!added.length) return res.status(400).json({ error: "الكلمة موجودة من قبل أو غير صالحة (حرفين على الأقل)" });
+    await panelLog(req, "إضافة كلمات لقائمة السب", "الكلمات: " + added.join("، "));
+    res.json({ ok: true, added: added.length, skipped });
+}));
+const profWordById = async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) { res.status(400).json({ error: "كلمة غير صحيحة" }); return null; }
+    const w = await ProfWord.findById(req.params.id);
+    if (!w) { res.status(404).json({ error: "الكلمة غير موجودة" }); return null; }
+    return w;
+};
+app.delete("/api/prof/words/:id", auth, full, wrap(async (req, res) => {
+    const w = await profWordById(req, res); if (!w) return;
+    await ProfWord.deleteOne({ _id: w._id });
+    await panelLog(req, "حذف كلمة من قائمة السب", "الكلمة: " + w.word + " (انقالت " + (w.count || 0) + " مرة)");
+    res.json({ ok: true });
+}));
+app.post("/api/prof/words/:id/toggle", auth, full, wrap(async (req, res) => {
+    const w = await profWordById(req, res); if (!w) return;
+    w.enabled = w.enabled === false; await w.save();
+    await panelLog(req, w.enabled ? "تشغيل كلمة بقائمة السب" : "إيقاف كلمة بقائمة السب", "الكلمة: " + w.word);
+    res.json({ ok: true, enabled: w.enabled });
+}));
+app.post("/api/prof/words/:id/reset", auth, full, wrap(async (req, res) => {
+    const w = await profWordById(req, res); if (!w) return;
+    const old = w.count || 0;
+    w.count = 0; w.lastAt = null; w.lastById = null; w.lastByTag = null; w.countSince = new Date(); await w.save();
+    await panelLog(req, "تصفير عدّاد كلمة", "الكلمة: " + w.word + " (كان " + old + ")");
+    res.json({ ok: true });
+}));
 
 // ── تنفيذ العلاج (الأزرار) — البوت هو اللي ينفّذ ──
 app.post("/api/events/:id/remedy", auth, full, wrap(async (req, res) => {
@@ -2188,7 +2250,7 @@ const CLIENT = String.raw`
 var PAGES=[['logs','📜 اللوق'],['stats','📊 الإحصائيات'],['bots','🤖 البوتات'],['perms','🔐 صلاحيات السيرفر'],['bans','🔨 الباندات']];
 var S={page:'logs',q:'',cat:'',unres:false,cu:false,events:[],sig:'',timer:null,permsTab:'roles',permsView:'danger',permsQ:'',meta:null,presence:true,level:'view',meId:null,tf:null};
 var CATS=[['','الكل'],['sus','⚠️ العمليات المشبوهة'],['watch','🔴 تحت المراقبة'],['newacc','🆕 حسابات جديدة'],['join','دخول'],['leave','خروج'],['kick','طرد'],['ban','حظر'],['role','الرتب'],['inquiry','📩 استفسارات الرتب'],['channel','القنوات'],['voice','🎙️ الرومات الصوتية'],['message','الرسائل المحذوفة'],['probot','🧹 حذف عبر ProBot'],['bot','البوتات'],['webhook','ويبهوكس'],['everyone','منشن everyone'],['server','إعدادات السيرفر'],['panel','عمليات اللوحة']];
-var RULE_AR={danger_manual:'خطر',new_account:'حساب جديد',mass_roles_created:'رتب جماعية',mass_role_delete:'حذف رتب',mass_channel_create:'إنشاء قنوات',mass_channel_delete:'حذف قنوات',mass_ban:'حظر جماعي',mass_kick:'طرد جماعي',dangerous_perm_grant:'صلاحيات خطيرة',dangerous_role_assigned:'رتبة خطيرة',bot_added:'بوت جديد',webhook_created:'ويبهوك',everyone_spam:'منشن everyone',mass_join:'غارة دخول',mass_msg_delete:'مسح ضخم',server_changed:'إعدادات السيرفر'};
+var RULE_AR={profanity:'سب / ألفاظ نابية',danger_manual:'خطر',new_account:'حساب جديد',mass_roles_created:'رتب جماعية',mass_role_delete:'حذف رتب',mass_channel_create:'إنشاء قنوات',mass_channel_delete:'حذف قنوات',mass_ban:'حظر جماعي',mass_kick:'طرد جماعي',dangerous_perm_grant:'صلاحيات خطيرة',dangerous_role_assigned:'رتبة خطيرة',bot_added:'بوت جديد',webhook_created:'ويبهوك',everyone_spam:'منشن everyone',mass_join:'غارة دخول',mass_msg_delete:'مسح ضخم',server_changed:'إعدادات السيرفر'};
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function toast(m){var t=$('toast');t.textContent=m;t.style.display='block';clearTimeout(t._t);t._t=setTimeout(function(){t.style.display='none';},3200);}
@@ -2222,7 +2284,7 @@ function vrDiag(s){
   if(!s.pkts&&(s.dbg||s.dep))det='<details style="margin:6px 0"><summary class="muted" style="font-size:12px">تفاصيل فنية</summary><pre style="direction:ltr;text-align:left;font-size:10px;white-space:pre-wrap;max-height:160px;overflow:auto">'+esc((s.dep||'')+'\n'+(s.dbg||''))+'</pre></details>';
   return '<p style="font-size:12px;color:#fbbf24;line-height:1.8">'+w+'</p>'+det;
 }
-async function vrOpen(sid){
+async function vrOpen(sid,at){
   vrStop();
   modal('<h3>🎬 تسجيل توضيحي</h3><p class="muted center" style="padding:20px 0">جارِ التحميل...</p>');
   var j;
@@ -2246,6 +2308,7 @@ async function vrOpen(sid){
     if(cur!==null)iv[u].push([cur,Math.min(span,cur+1500)]);
   });
   VR={s:s,E:E,span:span,att:att,iv:iv,T:0,playing:false,rate:1,sel:{},els:{},r0:null,r1:null,clip:false,drag:false,last:Date.now(),timer:null,sid:sid,wait:0};
+  if(at&&Number(at)>0){var _a=Number(at)-s.startedAt,_w=5*60*1000;VR.r0=Math.max(0,_a-_w);VR.r1=Math.min(span,_a+_w);VR.autoClip=true;VR.hit=_a;}   // مقطع السب: 5 دقايق قبل + 5 بعد
   VR.mv={};
   (s.mutes||[]).forEach(function(e){(VR.mv[e[0]]=VR.mv[e[0]]||[]).push([Number(e[2]),e[1]]);});
   Object.keys(VR.mv).forEach(function(u){VR.mv[u].sort(function(a,b){return a[0]-b[0];});});
@@ -2297,7 +2360,7 @@ function vrStart(){
   VR.last=Date.now();
   VR.timer=setInterval(vrTick,100);
   vrSelPaint();vrRangePaint();vrPaint();
-  if(VR.s.hasAudio)vrPlay();
+  if(VR.s.hasAudio){if(VR.autoClip&&VR.r0!=null){VR.autoClip=false;vrRangePlay();}else vrPlay();}
 }
 function vrOff(k){return k==='mix'?0:(Number(VR.s.tracks[k])||0);}
 function vrKeys(){
@@ -2627,7 +2690,7 @@ function closeModal(){if(typeof TK!=='undefined'&&TK)tkStop('');var o=$('ov');if
 function ask(msg){return new Promise(function(res){modal('<h3>تأكيد</h3><p style="line-height:1.8;margin-bottom:16px;white-space:pre-line">'+esc(msg)+'</p><div class="row" style="justify-content:flex-start"><button class="btn danger" id="ask-y">تأكيد</button><button class="btn gray" id="ask-n">إلغاء</button></div>');$('ask-y').onclick=function(){closeModal();res(true);};$('ask-n').onclick=function(){closeModal();res(false);};});}
 
 /* ── التنقل ── */
-function pagesList(){var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);}return p;}
+function pagesList(){var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.level==='full')p.push(['prof','🤬 قائمة السب']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);}return p;}
 function buildNav(){
   var wb=$('wbar');if(wb)wb.style.display='flex';
   var list=pagesList();
@@ -2637,7 +2700,7 @@ function buildNav(){
 function openDrawer(){$('drawer').classList.add('open');$('dov').classList.add('open');}
 function closeDrawer(){$('drawer').classList.remove('open');$('dov').classList.remove('open');}
 function go(p){S.page=p;closeDrawer();clearInterval(S.timer);buildNav();render();}
-function render(){if((S.page==='rec'||S.page==='chans')&&!S.recAdmin)S.page='logs';var f={logs:pgLogs,stats:pgStats,bots:pgBots,perms:pgPerms,bans:pgBans,members:pgMembers,rec:pgRec,chans:pgChans,live:pgLive}[S.page];f();}
+function render(){if((S.page==='rec'||S.page==='chans')&&!S.recAdmin)S.page='logs';if(S.page==='prof'&&S.level!=='full')S.page='logs';var f={logs:pgLogs,prof:pgProf,stats:pgStats,bots:pgBots,perms:pgPerms,bans:pgBans,members:pgMembers,rec:pgRec,chans:pgChans,live:pgLive}[S.page];f();}
 
 /* ══ اللوق ══ */
 function openBackfill(){
@@ -2817,7 +2880,8 @@ function evRow(e){
   if(e.resolved&&e.resolvedBy)meta+=' &nbsp;•&nbsp; حلّها: '+esc(e.resolvedBy);
   var acts='';
   if(e.hasMsgs)acts+='<button class="btn sm gray" onclick="showMsgs(\''+e._id+'\')">📄 عرض الرسائل</button>';
-  if(e.data&&e.data.recRoom)acts+=e.data.sid?'<button class="btn sm" onclick="vrOpen(\''+e.data.sid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button>':'<span class="badge low">بدون تسجيل</span>';
+  if(e.data&&e.data.profanity&&e.data.sid){var _pa=Number(e.data.at)||new Date(e.createdAt).getTime();badge='<span class="badge high">🤬 سب'+(e.data.word?' — «'+esc(e.data.word)+'»':'')+'</span>'+badge;acts+='<button class="btn sm danger" onclick="vrOpen(\''+e.data.sid+'\','+_pa+')">🎧 مقطع السب (5 د قبل + 5 د بعد)</button><button class="btn sm gray" onclick="vrOpen(\''+e.data.sid+'\')">📼 التسجيل كامل</button>';}
+  else if(e.data&&e.data.recRoom)acts+=e.data.sid?'<button class="btn sm" onclick="vrOpen(\''+e.data.sid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button>':'<span class="badge low">بدون تسجيل</span>';
   if(e.data&&e.data.watch){
     if(S.level==='full'){
       acts+='<button class="btn sm danger" data-id="'+e._id+'" onclick="watchPunish(this.dataset.id)">⚖️ العقوبة المناسبة</button>';
@@ -3001,7 +3065,7 @@ function drawEv(){
   var det=e.details?'<div class="card" style="margin:8px 0;padding:12px"><div class="muted" style="font-size:12px;margin-bottom:4px">📝 التفاصيل</div><div class="log-det">'+esc(e.details)+'</div></div>':'';
   var imgs=(e.images&&e.images.length)?'<div class="imgrow">'+e.images.map(function(im){return '<img src="/api/images/'+im.id+'" alt="" loading="lazy" onclick="showImg(\''+im.id+'\')">';}).join('')+'</div>':'';
   var msgs=e.hasMsgs?'<div style="margin-top:8px"><button class="btn sm gray" onclick="showMsgs(\''+e._id+'\')">📄 عرض الرسائل</button></div>':'';
-  var recb=(e.recRoom)?(e.recSid?'<div style="margin-top:8px"><button class="btn" onclick="vrOpen(\''+e.recSid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button></div>':'<div class="log-meta">⚠️ ما فيه تسجيل لهذي العملية</div>'):'';
+  var recb=(e.prof&&e.recSid)?'<div class="row" style="margin-top:8px;gap:6px"><button class="btn danger" onclick="vrOpen(\''+e.recSid+'\','+e.prof.at+')">🎧 مقطع السب (5 د قبل + 5 د بعد)</button><button class="btn gray" onclick="vrOpen(\''+e.recSid+'\')">📼 التسجيل كامل</button></div>':(e.recRoom)?(e.recSid?'<div style="margin-top:8px"><button class="btn" onclick="vrOpen(\''+e.recSid+'\')">🎬 تسجيل توضيحي + صوت وصورة</button></div>':'<div class="log-meta">⚠️ ما فيه تسجيل لهذي العملية</div>'):'';
   var ab='';
   if(sus){
     if(S.level==='full'){
@@ -3927,6 +3991,55 @@ async function dismissMember(id,name){
   try{await api('/api/members/'+id+'/dismiss',{method:'POST'});toast('تم الفصل');pgMembers();}catch(e){toast(e.message);}
 }
 
+/* ══ قائمة السب (للقائد والنائب) ══ */
+var PROF={list:[],total:0,stt:'unknown',q:''};
+async function pgProf(){
+  $('main').innerHTML='<h2 style="margin-bottom:6px">🤬 قائمة السب</h2>'
+   +'<div class="muted" style="font-size:12px;line-height:1.9;margin-bottom:10px">أي كلمة تنحط هنا، لو أحد قالها بالروم الصوتي ينزل إشعار باللوق فيه مقطع التسجيل (5 دقايق قبل + 5 بعد) وزر التسجيل كامل. وكل مرة تنقال تنحسب لها.</div>'
+   +'<div id="prof-st"></div>'
+   +'<div class="card"><div class="muted" style="font-size:12px;margin-bottom:6px">➕ إضافة كلمة (تقدر تكتب كذا كلمة بينها فاصلة أو سطر جديد)</div>'
+   +'<textarea id="prof-in" rows="2" maxlength="600" placeholder="مثال: زق، كلمة ثانية" style="width:100%;box-sizing:border-box;resize:vertical"></textarea>'
+   +'<div class="row" style="justify-content:flex-start;gap:8px;margin-top:8px"><button class="btn" onclick="profAdd()">➕ إضافة للقائمة</button></div></div>'
+   +'<div class="row" style="gap:8px;margin:10px 0;align-items:center"><input id="prof-q" placeholder="🔍 بحث بالقائمة" oninput="PROF.q=this.value;profPaint()" style="flex:1;min-width:0"><span id="prof-sum" class="muted" style="font-size:12px;white-space:nowrap"></span></div>'
+   +'<div id="prof-box"><div class="card center muted">جاري التحميل...</div></div>';
+  await profLoad();
+  clearInterval(S.timer);
+  S.timer=setInterval(function(){if(S.page==='prof'&&!$('ov')&&document.activeElement&&document.activeElement.id!=='prof-in'&&document.activeElement.id!=='prof-q')profLoad();},10000);
+}
+async function profLoad(){
+  try{var j=await api('/api/prof/words');if(S.page!=='prof')return;PROF.list=j.words||[];PROF.total=j.total||0;PROF.stt=j.stt;profPaint();}
+  catch(e){if($('prof-box')&&!PROF.list.length)$('prof-box').innerHTML='<div class="card center muted">'+esc(e.message)+'</div>';}
+}
+function profPaint(){
+  var st=$('prof-st');
+  if(st)st.innerHTML=(PROF.stt==='off'||PROF.stt==='err')?'<div class="warn" style="margin-bottom:10px">⚠️ كشف الكلام غير شغّال بالبوت'+(PROF.stt==='err'?' (الخدمة ترجع أخطاء — تأكد من مفتاح تحويل الصوت لنص)':' (مفتاح تحويل الصوت لنص ناقص)')+'. القائمة تنحفظ لكن ما راح ينحسب شي لين يشتغل.</div>':'';
+  var q=PROF.q.trim().toLowerCase();
+  var rows=PROF.list.filter(function(w){return !q||String(w.word).toLowerCase().indexOf(q)>=0;});
+  var sum=$('prof-sum');if(sum)sum.textContent=PROF.list.length+' كلمة • '+PROF.total+' مرة';
+  $('prof-box').innerHTML=rows.map(function(w){
+    return '<div class="card" style="'+(w.enabled?'':'opacity:.6')+'"><div class="row" style="justify-content:space-between;align-items:center;gap:8px">'
+      +'<div class="log-title" style="margin:0;font-size:18px">'+esc(w.word)+(w.enabled?'':' <span class="badge low">⏸️ موقوفة</span>')+'</div>'
+      +'<span class="badge '+(w.count?'high':'low')+'">🔢 '+w.count+' مرة</span></div>'
+      +'<div class="log-meta" style="margin-top:6px">➕ أضافها: '+esc(w.addedByTag)+' &nbsp;•&nbsp; 🕒 '+fmt(w.addedAt)+'</div>'
+      +(w.lastAt?'<div class="log-meta">🗣️ آخر مرة: '+esc(w.lastByTag||'-')+' — '+ago(w.lastAt)+'</div>':'<div class="log-meta">🗣️ ما انقالت للحين</div>')
+      +'<div class="row" style="justify-content:flex-start;gap:6px;margin-top:8px">'
+      +'<button class="btn sm gray" onclick="profToggle(\''+w.id+'\')">'+(w.enabled?'⏸️ إيقاف':'▶️ تشغيل')+'</button>'
+      +'<button class="btn sm gray" onclick="profReset(\''+w.id+'\')">🔄 تصفير العدّاد</button>'
+      +'<button class="btn sm danger" onclick="profDel(\''+w.id+'\')">🗑️ حذف</button></div></div>';
+  }).join('')||'<div class="card center muted">'+(PROF.list.length?'ما فيه كلمة مطابقة للبحث':'القائمة فاضية — أضف أول كلمة من فوق')+'</div>';
+}
+function profGet(id){for(var i=0;i<PROF.list.length;i++)if(PROF.list[i].id===id)return PROF.list[i];return null;}
+async function profAdd(){
+  var t=$('prof-in');if(!t||!t.value.trim()){toast('اكتب كلمة أول');return;}
+  try{var j=await api('/api/prof/words',{method:'POST',body:JSON.stringify({words:t.value})});t.value='';toast('تمت إضافة '+j.added+' كلمة'+((j.skipped&&j.skipped.length)?' • تخطيت: '+j.skipped.join('، '):''));profLoad();}
+  catch(e){toast(e.message);}
+}
+async function profDel(id){var w=profGet(id);if(!w)return;if(!(await ask('تحذف الكلمة «'+w.word+'» من القائمة؟\nانقالت '+w.count+' مرة، وعدّادها يروح معها.')))return;
+  try{await api('/api/prof/words/'+id,{method:'DELETE'});toast('تم الحذف');profLoad();}catch(e){toast(e.message);}}
+async function profToggle(id){try{var j=await api('/api/prof/words/'+id+'/toggle',{method:'POST'});toast(j.enabled?'تم التشغيل':'تم الإيقاف');profLoad();}catch(e){toast(e.message);}}
+async function profReset(id){var w=profGet(id);if(!w)return;if(!(await ask('تصفّر عدّاد «'+w.word+'»؟ (الحين '+w.count+')')))return;
+  try{await api('/api/prof/words/'+id+'/reset',{method:'POST'});toast('تم التصفير');profLoad();}catch(e){toast(e.message);}}
+
 /* ══ بوت تسجيل الرومات (لصاحب الصفحة فقط) ══ */
 var REC_ST={recording:'🔴 يسجّل الآن',live:'🟢 شغّال — ينتظر أحد يدخل الروم',starting:'🟡 جاري التشغيل...',error:'❌ فيه مشكلة',off:'⚫ متوقف',paused:'⏸️ موقوف — ما يسجّل',ops:'📻 مركز العمليات الذكي — شغّال بالتردد'};
 async function pgRec(){
@@ -4709,7 +4822,7 @@ function liveRefresh(d){
       });
       es.addEventListener('access',function(e){
         try{var d=JSON.parse(e.data);
-          if(d.level&&d.level!==S.level){S.level=d.level;S.canTalk=!!S.recAdmin||d.level==='full';if(S.page==='members'&&d.level!=='full'&&d.level!=='mgr')S.page='logs';closeModal();buildNav();render();toast(d.level==='full'?'تمت ترقيتك — صارت عندك صلاحية التعديل':d.level==='mgr'?'صرت مسؤول أفراد الأمن السيبراني — انفتحت لك صفحة الأعضاء':'تغيّرت صلاحيتك إلى عرض فقط');if(d.level==='full')loadNotices();}
+          if(d.level&&d.level!==S.level){S.level=d.level;S.canTalk=!!S.recAdmin||d.level==='full';if(S.page==='members'&&d.level!=='full'&&d.level!=='mgr')S.page='logs';if(S.page==='prof'&&d.level!=='full')S.page='logs';closeModal();buildNav();render();toast(d.level==='full'?'تمت ترقيتك — صارت عندك صلاحية التعديل':d.level==='mgr'?'صرت مسؤول أفراد الأمن السيبراني — انفتحت لك صفحة الأعضاء':'تغيّرت صلاحيتك إلى عرض فقط');if(d.level==='full')loadNotices();}
         }catch(x){}
       });
     }catch(e){}
