@@ -3635,7 +3635,7 @@ async function susOpen(b){
 
 /* ══ ⚠️ إنذار من اللوق ══ */
 function warnOpen(id){
-  modal('<h3>⚠️ إرسال إنذار للعضو</h3><textarea id="wnText" rows="4" maxlength="800" style="width:100%">لقينا عليك نشاط مسجّل عندنا، انتبه ولا يتكرر.</textarea><div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button><button class="btn danger" data-id="'+id+'" onclick="warnSend(this)">إرسال</button></div>');
+  modal('<h3>⚠️ إرسال إنذار للعضو</h3><textarea id="wnText" rows="4" maxlength="800" style="width:100%">هذا تنبيه من الأمن السيبراني، انتبه لتصرفاتك داخل السيرفر.</textarea><div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button><button class="btn danger" data-id="'+id+'" onclick="warnSend(this)">إرسال</button></div>');
   $('ov').classList.add('blur');
 }
 async function warnSend(b){
