@@ -1253,6 +1253,19 @@ app.delete("/api/perms/channels/:id/:tid", auth, full, wrap(async (req, res) => 
     res.json({ ok: true });
 }));
 
+app.get("/api/perms/categories", auth, full, wrap(async (req, res) => res.json(await callBot("categories", {}, 60000))));
+app.post("/api/perms/categories/apply", auth, full, wrap(async (req, res) => {
+    const b = req.body || {};
+    const r = await callBot("category_apply", { id: String(b.id || ""), roles: b.roles || [], allow: b.allow || [], deny: b.deny || [], children: !!b.children, who: req.session.user.tag }, 90000);
+    const ar = l => (l || []).map(n => PERM_AR[n] || n).join("، ");
+    await panelLog(req, "تعديل صلاحيات كاتجوري", "الكاتجوري: " + r.name + "\nالرتب: " + r.roles.join("، ") + "\n✓ " + (ar(b.allow) || "—") + "\n✗ " + (ar(b.deny) || "—") + "\nانطبقت على: " + r.done + (r.failed.length ? "\nفشل: " + r.failed.length : ""));
+    res.json(r);
+}));
+app.post("/api/events/:id/warn", auth, full, wrap(async (req, res) => {
+    await callBot("event_warn", { eventId: req.params.id, reason: String(req.body.reason || ""), byId: req.session.user.id, byTag: req.session.user.tag });
+    res.json({ ok: true });
+}));
+
 // ── API: بوت تسجيل الرومات (صفحة لصاحبها فقط) — كل شي ينفّذه البوت على استضافته، الموقع بس يرسل الطلب ──
 const recWho = req => ({ who: req.session.user.tag, whoId: req.session.user.id });
 app.get("/api/rec/bots", auth, recAdmin, wrap(async (req, res) => res.json(await callRecBot("rec_list", recWho(req), 30000))));
@@ -2052,6 +2065,14 @@ input:focus, select:focus { outline:none; border-color:var(--gold-soft); }
 .st.online { background:#22c55e; } .st.idle { background:#eab308; } .st.dnd { background:#ef4444; } .st.offline, .st.unknown { background:#64748b; }
 .bot { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; }
 .bot img { width:52px; height:52px; border-radius:50%; border:2px solid var(--gold); }
+.ov.blur { background:rgba(3,10,24,.55); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); overscroll-behavior:contain; }
+.cw-steps { display:flex; gap:5px; margin:10px 0 16px; } .cw-steps i { flex:1; height:4px; border-radius:4px; background:rgba(255,255,255,.12); } .cw-steps i.on { background:var(--gold); }
+.cw-pick { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.cw-card { padding:22px 10px; border-radius:14px; border:2px solid rgba(255,255,255,.14); background:none; color:inherit; font:inherit; cursor:pointer; font-size:17px; }
+.cw-card.on, .cw-item.on { border-color:var(--gold); background:rgba(212,175,55,.13); }
+.cw-list { max-height:48vh; overflow-y:auto; overscroll-behavior:contain; }
+.cw-item { display:flex; align-items:center; gap:10px; padding:11px 12px; margin-bottom:6px; border-radius:10px; border:1px solid rgba(255,255,255,.14); cursor:pointer; }
+.cw-item input { width:18px; height:18px; margin:0; flex:none; }
 .ov { position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:4000; display:flex; align-items:flex-start; justify-content:center; overflow-y:auto; padding:20px 12px; }
 .modal { background:#0d1f3c; border:1px solid var(--gold); border-radius:14px; padding:20px; max-width:560px; width:100%; margin:auto; }
 .modal h3 { text-align:center; }
@@ -2903,6 +2924,10 @@ function evRow(e){
       else acts+='<span class="badge medium">⏳ بانتظار القرار</span>';
     }else acts+='<span class="badge '+(e.inq.status==='investigation'?'high':'done')+'">'+(INQ_AR[e.inq.status]||'')+'</span>';
   }
+  if(S.level==='full'&&(e.actorId||e.targetId)&&e.actorId!==S.meId){
+    if(e.data&&e.data.warned)acts+='<span class="badge done">✅ انرسل إنذار</span>';
+    acts+='<button class="btn sm gray" data-id="'+e._id+'" onclick="warnOpen(this.dataset.id)">⚠️ إرسال إنذار</button>';
+  }
   var imgs=(e.data&&e.data.images&&e.data.images.length)?'<div class="imgrow">'+e.data.images.map(function(im){return '<img src="/api/images/'+im.id+'" alt="" loading="lazy" onclick="showImg(\''+im.id+'\')">';}).join('')+'</div>':'';
   return '<div class="'+cls+'" data-id="'+e._id+'"><div class="log-body"><div class="log-title">'+badge+'<span>'+esc(e.title)+'</span>'+(e.count>1&&sus?'<span class="badge low">×'+e.count+'</span>':'')+'</div>'
     +(e.details?'<div class="log-det">'+esc(e.details)+'</div>':'')+imgs+'<div class="log-meta">'+meta+'</div></div><div class="log-act">'+acts+'</div></div>';
@@ -3352,6 +3377,7 @@ async function pgPerms(){
    +(t==='members'?'':'<div class="tabs"><button class="tab '+(S.permsView==='danger'?'active':'')+'" onclick="S.permsView=\'danger\';pgPerms()">⚠️ الخطرة فقط</button>'
    +'<button class="tab '+(S.permsView==='all'?'active':'')+'" onclick="S.permsView=\'all\';pgPerms()">📋 الكل</button>'
    +((t==='channels'&&S.level==='full')?'<button id="chEditBtn" class="tab'+(S.chEdit?' active':'')+'" style="margin-inline-start:auto" onclick="toggleChEdit()">'+(S.chEdit?'✅ إنهاء التعديل':'✏️ تعديل')+'</button>':'')+'</div>')
+   +((t==='channels'&&S.level==='full')?'<button class="btn" style="width:100%;margin-bottom:12px" onclick="catOpen()">🗂️ تعديل الكاتجوريات</button>':'')
    +'<input id="pq" placeholder="'+(t==='roles'?'🔎 ابحث عن رتبة':t==='channels'?'🔎 ابحث عن شات':'🔎 ابحث بيوزر، اسم البروفايل، اسم السيرفر، أو الآيدي')+'" value="'+esc(S.permsQ)+'" style="margin-bottom:14px"><div id="pbox"><div class="card center muted">جاري التحميل...</div></div>';
   $('pq').oninput=function(){S.permsQ=this.value;if(S.permsTab==='roles')drawRoles(true);else if(S.permsTab==='channels')drawChannels(true);else drawMembers(true);};
   try{ if(t==='roles')await drawRoles();else if(t==='channels')await drawChannels();else await drawMembers(); }catch(e){toast(e.message);}
@@ -3529,6 +3555,78 @@ function editOv(cid,tid){
   };
 }
 function setTri(b,s){var row=b.closest('.prow');row.setAttribute('data-s',s);row.querySelectorAll('.tri button').forEach(function(x){x.classList.remove('on');});b.classList.add('on');}
+
+/* ══ 🗂️ معالج الكاتجوريات ══ */
+var CW=null;
+function cwShow(html){
+  var o=$('ov');
+  if(!o||!o.classList.contains('blur')){modal(html);$('ov').classList.add('blur');}
+  else o.querySelector('.modal').innerHTML=html;
+}
+async function catOpen(){
+  cwShow('<h3>🗂️ تعديل الكاتجوريات</h3><div class="card center muted">جاري التحميل...</div>');
+  try{
+    var c=await api('/api/perms/categories'),r=await api('/api/perms/roles');
+    CW={step:1,mode:'',cats:c.categories,roles:r.roles,sel:{},rs:{},pm:{},kids:null,busy:false};cwDraw();
+  }catch(e){closeModal();toast(e.message);}
+}
+function cwIds(o){return Object.keys(o).filter(function(k){return o[k];});}
+function cwItems(list,map,type,locked){
+  return list.map(function(x){return '<label class="cw-item'+(map[x.id]?' on':'')+'"><input type="checkbox" data-t="'+type+'" data-id="'+x.id+'"'+(map[x.id]?' checked':'')+(locked?' disabled':'')+' onchange="cwCheck(this)"><span>'+(type==='sel'?'📁 ':'👥 ')+esc(x.name)+(type==='sel'?' <span class="muted">('+x.count+' شات)</span>':'')+'</span></label>';}).join('')||'<div class="card center muted">ما فيه شي</div>';
+}
+function cwCheck(i){CW[i.getAttribute('data-t')][i.getAttribute('data-id')]=i.checked;i.parentNode.classList.toggle('on',i.checked);}
+function cwMode(b){CW.mode=b.getAttribute('data-v');CW.sel={};if(CW.mode==='all')CW.cats.forEach(function(c){CW.sel[c.id]=true;});cwDraw();}
+function cwKids(b){CW.kids=b.getAttribute('data-v')==='1';cwDraw();}
+function cwTri(b){var v=b.getAttribute('data-v');CW.pm[b.parentNode.getAttribute('data-k')]=v;b.parentNode.querySelectorAll('button').forEach(function(x){x.classList.toggle('on',x===b);});}
+function cwCard(fn,v,on,txt){return '<button class="cw-card'+(on?' on':'')+'" data-v="'+v+'" onclick="'+fn+'(this)">'+txt+'</button>';}
+function cwDraw(){
+  var s=CW.step,body='',title=['','وش تبي تعدّل؟','الكاتجوريات','أي رتبة تبي تحط؟','وش الصلاحيات؟','الشاتات التابعة','تأكيد'][s];
+  if(s===1)body='<div class="cw-pick">'+cwCard('cwMode','all',CW.mode==='all','🗂️<br>الكل')+cwCard('cwMode','some',CW.mode==='some','☑️<br>محدد')+'</div>';
+  if(s===2)body='<div class="cw-list">'+cwItems(CW.cats,CW.sel,'sel',CW.mode==='all')+'</div>';
+  if(s===3)body='<div class="cw-list">'+cwItems(CW.roles,CW.rs,'rs',false)+'</div>';
+  if(s===4)body='<p class="muted center" style="font-size:12px">✓ سماح — بدون تغيير ✗ منع</p><div class="cw-list">'+S.meta.channel.map(function(p){
+    var v=CW.pm[p.k]||'n';
+    return '<div class="prow"><span>'+pn(p)+(p.danger?' <span class="chip '+p.danger+'">خطيرة</span>':'')+'</span><div class="tri" data-k="'+p.k+'">'+['a','n','d'].map(function(x){return '<button class="'+x+(v===x?' on':'')+'" data-v="'+x+'" onclick="cwTri(this)">'+(x==='a'?'✓':x==='d'?'✗':'—')+'</button>';}).join('')+'</div></div>';
+  }).join('')+'</div>';
+  if(s===5)body='<p class="center" style="margin-bottom:12px">تبي الشاتات التابعة للكاتجوريات ذي تنطبق عليها الصلاحيات؟</p><div class="cw-pick">'+cwCard('cwKids','1',CW.kids===true,'إي، طبّقها')+cwCard('cwKids','0',CW.kids===false,'لا، الكاتجوري بس')+'</div>';
+  if(s===6){
+    var names=function(list,map){return list.filter(function(x){return map[x.id];}).map(function(x){return esc(x.name);}).join('، ');};
+    var perms=function(v){return S.meta.channel.filter(function(p){return CW.pm[p.k]===v;}).map(pn).join('، ')||'—';};
+    body='<div class="cw-list"><div class="card">📁 '+names(CW.cats,CW.sel)+'</div><div class="card">👥 '+names(CW.roles,CW.rs)+'</div><div class="card">✓ '+perms('a')+'<br>✗ '+perms('d')+'</div><div class="card">'+(CW.kids?'مع الشاتات التابعة':'الكاتجوريات فقط')+'</div></div><div id="cwProg" class="center muted"></div>';
+  }
+  cwShow('<h3>🗂️ '+title+'</h3><div class="cw-steps">'+[1,2,3,4,5,6].map(function(n){return '<i class="'+(n<=s?'on':'')+'"></i>';}).join('')+'</div>'+body
+    +'<div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="'+(s>1?'cwBack()':'closeModal()')+'">'+(s>1?'رجوع':'إلغاء')+'</button><button class="btn" id="cwNext" onclick="cwNext()">'+(s===6?'✅ طبّق':'التالي')+'</button></div>');
+}
+function cwBack(){if(CW.busy)return;CW.step--;cwDraw();}
+async function cwNext(){
+  var s=CW.step;
+  if(s===1&&!CW.mode)return toast('اختر الكل أو محدد');
+  if(s===2&&!cwIds(CW.sel).length)return toast('اختر كاتجوري واحد على الأقل');
+  if(s===3&&!cwIds(CW.rs).length)return toast('اختر رتبة');
+  var allow=Object.keys(CW.pm).filter(function(k){return CW.pm[k]==='a';}),deny=Object.keys(CW.pm).filter(function(k){return CW.pm[k]==='d';});
+  if(s===4&&!allow.length&&!deny.length)return toast('حدد صلاحية وحدة على الأقل');
+  if(s===5&&CW.kids===null)return toast('اختر إي أو لا');
+  if(s<6){CW.step++;cwDraw();return;}
+  if(CW.busy)return;CW.busy=true;$('cwNext').disabled=true;
+  var w=CW,ids=cwIds(w.sel),ok=0,bad=[];
+  for(var i=0;i<ids.length;i++){
+    if($('cwProg'))$('cwProg').textContent='جاري التطبيق '+(i+1)+' من '+ids.length+'...';
+    try{var r=await api('/api/perms/categories/apply',{method:'POST',body:JSON.stringify({id:ids[i],roles:cwIds(w.rs),allow:allow,deny:deny,children:w.kids})});ok+=r.done;bad=bad.concat(r.failed);}
+    catch(e){bad.push(e.message);}
+  }
+  cwShow('<h3>'+(bad.length?'⚠️ خلص مع أخطاء':'✅ تم التطبيق')+'</h3><p class="center">انطبقت على '+ok+' قناة وكاتجوري</p><div class="cw-list">'+bad.map(function(x){return '<div class="card">'+esc(x)+'</div>';}).join('')+'</div><div class="row" style="margin-top:14px"><button class="btn" onclick="closeModal();drawChannels()">إغلاق</button></div>');
+}
+
+/* ══ ⚠️ إنذار من اللوق ══ */
+function warnOpen(id){
+  modal('<h3>⚠️ إرسال إنذار للعضو</h3><textarea id="wnText" rows="4" maxlength="800" style="width:100%">لقينا عليك نشاط مسجّل عندنا، انتبه ولا يتكرر.</textarea><div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button><button class="btn danger" data-id="'+id+'" onclick="warnSend(this)">إرسال</button></div>');
+  $('ov').classList.add('blur');
+}
+async function warnSend(b){
+  b.disabled=true;
+  try{await api('/api/events/'+b.getAttribute('data-id')+'/warn',{method:'POST',body:JSON.stringify({reason:$('wnText').value})});toast('✅ انرسل الإنذار');closeModal();}
+  catch(e){toast(e.message);b.disabled=false;}
+}
 
 /* ══ إشعارات القيادة ══ */
 /* ══ 👁️ المراقبة + 📂 رفع تحقيق ══ */
