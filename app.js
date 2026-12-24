@@ -1262,7 +1262,7 @@ app.post("/api/perms/categories/apply", auth, full, wrap(async (req, res) => {
     res.json(r);
 }));
 app.post("/api/events/:id/sus-report", auth, wrap(async (req, res) => {
-    await callBot("sus_report", { eventId: req.params.id, reason: String(req.body.reason || ""), extra: String(req.body.extra || ""), byId: req.session.user.id, byTag: req.session.user.tag });
+    await callBot("sus_report", { eventId: req.params.id, byId: req.session.user.id, byTag: req.session.user.tag });
     res.json({ ok: true });
 }));
 app.post("/api/events/:id/warn", auth, full, wrap(async (req, res) => {
@@ -2934,7 +2934,7 @@ function evRow(e){
   }
   if(e.rule==='new_account'&&e.targetId){
     if(e.data&&e.data.susBy)acts+='<span class="badge medium">🕵️ رفع تقرير: '+esc(e.data.susBy)+'</span>';
-    acts+='<button class="btn sm danger" data-id="'+e._id+'" onclick="susOpen(this.dataset.id)">🚨 إرسال تقرير عضو مشبوه فيه</button>';
+    acts+='<button class="btn sm danger" data-id="'+e._id+'" onclick="susOpen(this)">🚨 إرسال تقرير عضو مشبوه فيه</button>';
   }
   var imgs=(e.data&&e.data.images&&e.data.images.length)?'<div class="imgrow">'+e.data.images.map(function(im){return '<img src="/api/images/'+im.id+'" alt="" loading="lazy" onclick="showImg(\''+im.id+'\')">';}).join('')+'</div>':'';
   return '<div class="'+cls+'" data-id="'+e._id+'"><div class="log-body"><div class="log-title">'+badge+'<span>'+esc(e.title)+'</span>'+(e.count>1&&sus?'<span class="badge low">×'+e.count+'</span>':'')+'</div>'
@@ -3626,14 +3626,11 @@ async function cwNext(){
 }
 
 /* ══ 🕵️ تقرير عضو مشبوه ══ */
-function susOpen(id){
-  modal('<h3>🚨 تقرير عضو مشبوه فيه</h3><p class="muted center" style="margin-bottom:10px">العضو الداخل ينضاف تلقائياً</p><textarea id="susReason" rows="4" maxlength="900" placeholder="سبب الاشتباه" style="width:100%;margin-bottom:8px"></textarea><input id="susExtra" placeholder="آيدي مشتبهين ثانيين (اختياري)"><div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button><button class="btn danger" data-id="'+id+'" onclick="susSend(this)">رفع التقرير</button></div>');
-  $('ov').classList.add('blur');
-}
-async function susSend(b){
+async function susOpen(b){
   b.disabled=true;
-  try{await api('/api/events/'+b.getAttribute('data-id')+'/sus-report',{method:'POST',body:JSON.stringify({reason:$('susReason').value,extra:$('susExtra').value})});toast('✅ انرفع التقرير');closeModal();}
-  catch(e){toast(e.message);b.disabled=false;}
+  try{await api('/api/events/'+b.getAttribute('data-id')+'/sus-report',{method:'POST'});toast('✅ انرفع التقرير');}
+  catch(e){toast(e.message);}
+  b.disabled=false;
 }
 
 /* ══ ⚠️ إنذار من اللوق ══ */
