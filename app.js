@@ -1265,16 +1265,6 @@ app.post("/api/events/:id/sus-report", auth, wrap(async (req, res) => {
     await callBot("sus_report", { eventId: req.params.id, byId: req.session.user.id, byTag: req.session.user.tag });
     res.json({ ok: true });
 }));
-const extCall = (type, args) => wrap(async (req, res) => res.json(await callBot(type, { ...args(req), byId: req.session.user.id }, 30000)));
-app.get("/api/ext", auth, extCall("ext_list", () => ({})));
-app.post("/api/ext/check", auth, recAdmin, extCall("ext_check", r => ({ id: String(r.body.id || "") })));
-app.post("/api/ext/add", auth, recAdmin, extCall("ext_add", r => ({ id: String(r.body.id || ""), mode: String(r.body.mode || "") })));
-app.post("/api/ext/:id/rec", auth, recAdmin, extCall("ext_rec", r => ({ id: r.params.id, channelId: String(r.body.channelId || "") })));
-app.get("/api/ext/:id/recinfo", auth, extCall("ext_recinfo", r => ({ id: r.params.id })));
-app.get("/api/ext/:id/clips/:clip", auth, extCall("ext_clip", r => ({ id: r.params.id, clip: r.params.clip })));
-app.delete("/api/ext/:id", auth, recAdmin, extCall("ext_remove", r => ({ id: r.params.id })));
-app.get("/api/ext/:id/data/:what", auth, extCall("ext_data", r => ({ id: r.params.id, what: r.params.what })));
-app.get("/api/ext/:id/events", auth, extCall("ext_events", r => ({ id: r.params.id, before: String(r.query.before || "") })));
 app.post("/api/events/:id/warn", auth, full, wrap(async (req, res) => {
     await callBot("event_warn", { eventId: req.params.id, reason: String(req.body.reason || ""), byId: req.session.user.id, byTag: req.session.user.tag });
     res.json({ ok: true });
@@ -2725,7 +2715,7 @@ function closeModal(){if(typeof TK!=='undefined'&&TK)tkStop('');var o=$('ov');if
 function ask(msg){return new Promise(function(res){modal('<h3>تأكيد</h3><p style="line-height:1.8;margin-bottom:16px;white-space:pre-line">'+esc(msg)+'</p><div class="row" style="justify-content:flex-start"><button class="btn danger" id="ask-y">تأكيد</button><button class="btn gray" id="ask-n">إلغاء</button></div>');$('ask-y').onclick=function(){closeModal();res(true);};$('ask-n').onclick=function(){closeModal();res(false);};});}
 
 /* ── التنقل ── */
-function pagesList(){if(S.ext)return [['xlog','📜 اللوق'],['xrec','🎙️ التسجيلات'],['xbots','🤖 البوتات'],['xroles','👥 الرتب'],['xchans','💬 الشاتات'],['xbans','🔨 الباندات'],['xexit','↩️ رجوع للأساسي']].filter(function(p){return !(p[0]==='xlog'&&S.ext.mode==='rec')&&!(p[0]==='xrec'&&S.ext.mode==='log');});var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.level==='full')p.push(['prof','🤬 قائمة السب']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);p.push(['srv','🌐 السيرفرات']);}return p;}
+function pagesList(){var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.level==='full')p.push(['prof','🤬 قائمة السب']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);}return p;}
 function buildNav(){
   var wb=$('wbar');if(wb)wb.style.display='flex';
   var list=pagesList();
@@ -2735,7 +2725,7 @@ function buildNav(){
 function openDrawer(){$('drawer').classList.add('open');$('dov').classList.add('open');}
 function closeDrawer(){$('drawer').classList.remove('open');$('dov').classList.remove('open');}
 function go(p){S.page=p;closeDrawer();clearInterval(S.timer);buildNav();render();}
-function render(){if(S.ext){pgExt();return;}if((S.page==='rec'||S.page==='chans'||S.page==='srv')&&!S.recAdmin)S.page='logs';if(S.page==='prof'&&S.level!=='full')S.page='logs';var f={srv:pgSrv,logs:pgLogs,prof:pgProf,stats:pgStats,bots:pgBots,perms:pgPerms,bans:pgBans,members:pgMembers,rec:pgRec,chans:pgChans,live:pgLive}[S.page];f();}
+function render(){if((S.page==='rec'||S.page==='chans')&&!S.recAdmin)S.page='logs';if(S.page==='prof'&&S.level!=='full')S.page='logs';var f={logs:pgLogs,prof:pgProf,stats:pgStats,bots:pgBots,perms:pgPerms,bans:pgBans,members:pgMembers,rec:pgRec,chans:pgChans,live:pgLive}[S.page];f();}
 
 /* ══ اللوق ══ */
 function openBackfill(){
@@ -2775,7 +2765,7 @@ function showRecovered(){
 }
 function pgLogs(){
   var opts=CATS.map(function(c){return '<option value="'+c[0]+'"'+(S.cat===c[0]?' selected':'')+'>'+c[1]+'</option>';}).join('');
-  $('main').innerHTML='<h2>📜 اللوق الشامل</h2><button class="btn" style="width:100%;margin-bottom:12px" onclick="exPick()">🌐 السيرفرات</button><div class="card"><div class="filters">'
+  $('main').innerHTML='<h2>📜 اللوق الشامل</h2><div class="card"><div class="filters">'
    +'<input id="f-q" placeholder="🔎 شخص (اسم/آيدي) أو وقت وتاريخ" value="'+esc(S.q)+'">'
    +'<select id="f-cat">'+opts+'</select>'
    +'<label class="chk"><input type="checkbox" id="f-un"'+(S.unres?' checked':'')+'> غير المحلولة فقط</label>'
@@ -3633,93 +3623,6 @@ async function cwNext(){
     catch(e){bad.push(e.message);}
   }
   cwShow('<h3>'+(bad.length?'⚠️ خلص مع أخطاء':'✅ تم التطبيق')+'</h3><p class="center">انطبقت على '+ok+' قناة وكاتجوري</p><div class="cw-list">'+bad.map(function(x){return '<div class="card">'+esc(x)+'</div>';}).join('')+'</div><div class="row" style="margin-top:14px"><button class="btn" onclick="closeModal();drawChannels()">إغلاق</button></div>');
-}
-
-/* ══ 🌐 السيرفرات ══ */
-var EX={id:'',last:''};
-async function pgSrv(){
-  $('main').onclick=null;
-  $('main').innerHTML='<h2>🌐 السيرفرات</h2><button class="btn" style="width:100%;margin-bottom:12px" onclick="exNew()">➕ إنشاء سيرفر</button><div id="exbox"><div class="card center muted">جاري التحميل...</div></div>';
-  try{
-    var j=await api('/api/ext');if(S.page!=='srv')return;
-    $('exbox').innerHTML=j.guilds.map(function(g){return '<div class="card"><h3>'+esc(g.name)+(g.present?'':' <span class="badge medium">البوت طلع منه</span>')+'</h3><div class="row" style="justify-content:flex-start;gap:8px"><button class="btn sm" data-id="'+g.id+'" data-name="'+esc(g.name)+'" data-mode="'+g.mode+'" onclick="exOpen(this)">🌐 ادخل السيرفر</button><button class="btn sm danger" data-id="'+g.id+'" onclick="exDel(this)">حذف</button></div></div>';}).join('')||'<div class="card center muted">ما أضفت أي سيرفر للحين</div>';
-  }catch(e){$('exbox').innerHTML='<div class="card center muted">'+esc(e.message)+'</div>';}
-}
-function exNew(){
-  modal('<h3>➕ إنشاء سيرفر</h3><input id="exId" inputmode="numeric" placeholder="آيدي السيرفر" style="width:100%"><div id="exMsg" style="margin-top:12px"></div><div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button><button class="btn" onclick="exCheck(this)">التالي</button></div>');
-  $('ov').classList.add('blur');
-}
-async function exCheck(b){
-  EX.id=$('exId').value.trim();b.disabled=true;
-  try{
-    var r=await api('/api/ext/check',{method:'POST',body:JSON.stringify({id:EX.id})});
-    if(!r.present)$('exMsg').innerHTML='<div class="warn">بوت الأمن السيبراني مو موجود بهذا السيرفر. <a href="'+esc(r.invite)+'" target="_blank" rel="noopener">أدخله من هنا</a> وبعدين اضغط التالي.</div>';
-    else $('exMsg').innerHTML='<p class="center">✅ '+esc(r.name)+'</p>'+(r.audit?'':'<div class="warn">البوت ما عنده «عرض سجل التدقيق»، أعطه الصلاحية عشان يتسجل كل شي.</div>')+[['log','📜 لوق'],['rec','🎙️ تسجيلات'],['all','🗂️ الكل']].map(function(m){return '<button class="btn" style="width:100%;margin-bottom:8px" data-m="'+m[0]+'" onclick="exAdd(this)">'+m[1]+'</button>';}).join('');
-  }catch(e){toast(e.message);}
-  b.disabled=false;
-}
-async function exAdd(b){
-  b.disabled=true;
-  try{await api('/api/ext/add',{method:'POST',body:JSON.stringify({id:EX.id,mode:b.getAttribute('data-m')})});closeModal();toast('✅ انضاف السيرفر');pgSrv();}
-  catch(e){toast(e.message);b.disabled=false;}
-}
-async function exDel(b){
-  var id=b.getAttribute('data-id');
-  if(!(await ask('تحذف السيرفر ولوقه كامل؟')))return;
-  try{await api('/api/ext/'+id,{method:'DELETE'});pgSrv();}catch(e){toast(e.message);}
-}
-function exOpen(b){exEnter(b.getAttribute('data-id'),b.getAttribute('data-name'),b.getAttribute('data-mode'));}
-function exEnter(id,name,mode){S.ext={id:id,name:name,mode:mode};closeModal();go(mode==='rec'?'xrec':'xlog');}
-async function exPick(){
-  modal('<h3>🌐 السيرفرات</h3><div id="expick" class="muted center">جاري التحميل...</div><div class="row" style="margin-top:14px"><button class="btn gray" onclick="closeModal()">إغلاق</button></div>');
-  $('ov').classList.add('blur');
-  try{
-    var j=await api('/api/ext');if(!$('expick'))return;
-    $('expick').innerHTML=j.guilds.map(function(g){return '<button class="btn" style="width:100%;margin-bottom:8px" data-id="'+g.id+'" data-name="'+esc(g.name)+'" data-mode="'+g.mode+'" onclick="exOpen(this)"'+(g.present?'':' disabled')+'>'+esc(g.name)+'</button>';}).join('')||'ما فيه سيرفرات مضافة';
-  }catch(e){toast(e.message);}
-}
-async function pgExt(){
-  if(S.page==='xexit'){S.ext=null;go('logs');return;}
-  var page=S.page,id=S.ext.id;$('main').onclick=null;
-  $('main').innerHTML='<div class="card" style="border-color:var(--gold)">🌐 أنت الحين في: <b>'+esc(S.ext.name)+'</b> <button class="btn sm gray" onclick="go(this.value)" value="xexit">رجوع للأساسي</button></div><div id="exlist"></div><div class="center"><button class="btn gray" id="exmore" style="display:none" onclick="exLoad()">تحميل المزيد</button></div>';
-  if(page==='xlog'){EX.id=id;EX.last='';exLoad();return;}
-  if(page==='xrec'){exRec();return;}
-  try{
-    var j=await api('/api/ext/'+id+'/data/'+page.slice(1));if(S.page!==page||!S.ext||S.ext.id!==id)return;
-    $('exlist').innerHTML=j.items.map(function(x){return '<div class="card"><h3>'+esc(x.t)+'</h3><div class="muted" style="white-space:pre-line">'+esc(x.s)+'</div></div>';}).join('')||'<div class="card center muted">ما فيه شي</div>';
-  }catch(e){toast(e.message);}
-}
-async function exRec(){
-  var id=S.ext.id;
-  try{
-    var j=await api('/api/ext/'+id+'/recinfo');if(S.page!=='xrec'||!$('exlist'))return;
-    var ctl=S.recAdmin?'<div class="card"><select id="exroom" style="width:100%;margin-bottom:8px">'+j.rooms.map(function(r){return '<option value="'+r.id+'"'+(r.id===j.current?' selected':'')+'>'+esc(r.name)+'</option>';}).join('')+'</select><div class="row" style="justify-content:flex-start;gap:8px"><button class="btn" data-on="1" onclick="exRecSet(this)">⏺️ سجّل هذا الروم</button><button class="btn danger" onclick="exRecSet(this)">⏹️ إيقاف</button></div></div>':'';
-    var now=j.rooms.find(function(r){return r.id===j.current;});
-    $('exlist').innerHTML=ctl+'<div class="row" style="justify-content:space-between;margin:8px 0"><span>'+(now?'🔴 يسجّل: '+esc(now.name):'⚫ التسجيل واقف')+'</span><button class="btn sm gray" onclick="exRec()">🔄 تحديث</button></div>'
-      +(j.clips.map(function(c){return '<div class="card"><b>👤 '+esc(c.user)+'</b><div class="muted" style="font-size:12px;margin:4px 0 8px">🎙️ '+esc(c.channel)+' • '+c.secs+' ثانية • '+fmt(c.createdAt)+'</div><button class="btn sm" data-c="'+c._id+'" onclick="exPlay(this)">▶️ استمع</button></div>';}).join('')||'<div class="card center muted">ما فيه تسجيلات للحين</div>');
-  }catch(e){toast(e.message);}
-}
-async function exRecSet(b){
-  b.disabled=true;
-  try{await api('/api/ext/'+S.ext.id+'/rec',{method:'POST',body:JSON.stringify({channelId:b.getAttribute('data-on')?$('exroom').value:''})});await exRec();}
-  catch(e){toast(e.message);b.disabled=false;}
-}
-async function exPlay(b){
-  b.disabled=true;
-  try{
-    var j=await api('/api/ext/'+S.ext.id+'/clips/'+b.getAttribute('data-c'));
-    var a=document.createElement('audio');a.controls=true;a.style.width='100%';a.src='data:audio/ogg;base64,'+j.audio;
-    b.replaceWith(a);a.play().catch(function(){});
-  }catch(e){toast(e.message);b.disabled=false;}
-}
-
-async function exLoad(){
-  try{
-    var j=await api('/api/ext/'+EX.id+'/events?before='+encodeURIComponent(EX.last));if(!$('exlist'))return;
-    j.events.forEach(function(e){EX.last=e.createdAt;$('exlist').insertAdjacentHTML('beforeend','<div class="card"><h3>'+esc(e.title)+'</h3><div style="white-space:pre-line">'+esc(e.details)+'</div><div class="muted" style="font-size:12px;margin-top:8px">👤 '+esc(e.actorTag||'—')+' • '+fmt(e.createdAt)+'</div></div>');});
-    if(!$('exlist').children.length)$('exlist').innerHTML='<div class="card center muted">ما فيه شي للحين</div>';
-    $('exmore').style.display=j.events.length<40?'none':'';
-  }catch(e){toast(e.message);}
 }
 
 /* ══ 🕵️ تقرير عضو مشبوه ══ */
@@ -4995,7 +4898,7 @@ function liveRefresh(d){
     if($('ov')||$('dismissed'))return;
     var a=document.activeElement;
     if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))return;
-    if(S.ext||S.page==='srv'||S.page==='rec'||S.page==='chans'||S.page==='live'||$('lvroom')||$('vrroom')||(S.page==='perms'&&S.chEdit))return;
+    if(S.page==='rec'||S.page==='chans'||S.page==='live'||$('lvroom')||$('vrroom')||(S.page==='perms'&&S.chEdit))return;
     var y=window.pageYOffset||0;
     render();
     setTimeout(function(){window.scrollTo(0,y);},350);
