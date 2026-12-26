@@ -1265,6 +1265,12 @@ app.post("/api/events/:id/sus-report", auth, wrap(async (req, res) => {
     await callBot("sus_report", { eventId: req.params.id, byId: req.session.user.id, byTag: req.session.user.tag });
     res.json({ ok: true });
 }));
+const extCall = (type, args) => wrap(async (req, res) => res.json(await callBot(type, { ...args(req), byId: req.session.user.id }, 30000)));
+app.get("/api/ext", auth, recAdmin, extCall("ext_list", () => ({})));
+app.post("/api/ext/check", auth, recAdmin, extCall("ext_check", r => ({ id: String(r.body.id || "") })));
+app.post("/api/ext/add", auth, recAdmin, extCall("ext_add", r => ({ id: String(r.body.id || "") })));
+app.delete("/api/ext/:id", auth, recAdmin, extCall("ext_remove", r => ({ id: r.params.id })));
+app.get("/api/ext/:id/events", auth, recAdmin, extCall("ext_events", r => ({ id: r.params.id, before: String(r.query.before || "") })));
 app.post("/api/events/:id/warn", auth, full, wrap(async (req, res) => {
     await callBot("event_warn", { eventId: req.params.id, reason: String(req.body.reason || ""), byId: req.session.user.id, byTag: req.session.user.tag });
     res.json({ ok: true });
@@ -2715,7 +2721,7 @@ function closeModal(){if(typeof TK!=='undefined'&&TK)tkStop('');var o=$('ov');if
 function ask(msg){return new Promise(function(res){modal('<h3>تأكيد</h3><p style="line-height:1.8;margin-bottom:16px;white-space:pre-line">'+esc(msg)+'</p><div class="row" style="justify-content:flex-start"><button class="btn danger" id="ask-y">تأكيد</button><button class="btn gray" id="ask-n">إلغاء</button></div>');$('ask-y').onclick=function(){closeModal();res(true);};$('ask-n').onclick=function(){closeModal();res(false);};});}
 
 /* ── التنقل ── */
-function pagesList(){var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.level==='full')p.push(['prof','🤬 قائمة السب']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);}return p;}
+function pagesList(){var p=PAGES.slice();p.push(['live','🔴 التسجيلات المباشرة']);if(S.level==='full'||S.level==='mgr')p.push(['members','👥 الأعضاء']);if(S.level==='full')p.push(['prof','🤬 قائمة السب']);if(S.recAdmin){p.push(['rec','🎙️ بوت تسجيل الرومات']);p.push(['chans','🗂️ الرومات']);p.push(['srv','🌐 السيرفرات']);}return p;}
 function buildNav(){
   var wb=$('wbar');if(wb)wb.style.display='flex';
   var list=pagesList();
@@ -2725,7 +2731,7 @@ function buildNav(){
 function openDrawer(){$('drawer').classList.add('open');$('dov').classList.add('open');}
 function closeDrawer(){$('drawer').classList.remove('open');$('dov').classList.remove('open');}
 function go(p){S.page=p;closeDrawer();clearInterval(S.timer);buildNav();render();}
-function render(){if((S.page==='rec'||S.page==='chans')&&!S.recAdmin)S.page='logs';if(S.page==='prof'&&S.level!=='full')S.page='logs';var f={logs:pgLogs,prof:pgProf,stats:pgStats,bots:pgBots,perms:pgPerms,bans:pgBans,members:pgMembers,rec:pgRec,chans:pgChans,live:pgLive}[S.page];f();}
+function render(){if((S.page==='rec'||S.page==='chans'||S.page==='srv')&&!S.recAdmin)S.page='logs';if(S.page==='prof'&&S.level!=='full')S.page='logs';var f={srv:pgSrv,logs:pgLogs,prof:pgProf,stats:pgStats,bots:pgBots,perms:pgPerms,bans:pgBans,members:pgMembers,rec:pgRec,chans:pgChans,live:pgLive}[S.page];f();}
 
 /* ══ اللوق ══ */
 function openBackfill(){
@@ -3623,6 +3629,53 @@ async function cwNext(){
     catch(e){bad.push(e.message);}
   }
   cwShow('<h3>'+(bad.length?'⚠️ خلص مع أخطاء':'✅ تم التطبيق')+'</h3><p class="center">انطبقت على '+ok+' قناة وكاتجوري</p><div class="cw-list">'+bad.map(function(x){return '<div class="card">'+esc(x)+'</div>';}).join('')+'</div><div class="row" style="margin-top:14px"><button class="btn" onclick="closeModal();drawChannels()">إغلاق</button></div>');
+}
+
+/* ══ 🌐 السيرفرات ══ */
+var EX={id:'',last:''};
+async function pgSrv(){
+  $('main').onclick=null;
+  $('main').innerHTML='<h2>🌐 السيرفرات</h2><button class="btn" style="width:100%;margin-bottom:12px" onclick="exNew()">➕ إنشاء سيرفر</button><div id="exbox"><div class="card center muted">جاري التحميل...</div></div>';
+  try{
+    var j=await api('/api/ext');if(S.page!=='srv')return;
+    $('exbox').innerHTML=j.guilds.map(function(g){return '<div class="card"><h3>'+esc(g.name)+(g.present?'':' <span class="badge medium">البوت طلع منه</span>')+'</h3><div class="row" style="justify-content:flex-start;gap:8px"><button class="btn sm" data-id="'+g.id+'" onclick="exOpen(this)">📜 اللوق</button><button class="btn sm danger" data-id="'+g.id+'" onclick="exDel(this)">حذف</button></div></div>';}).join('')||'<div class="card center muted">ما أضفت أي سيرفر للحين</div>';
+  }catch(e){$('exbox').innerHTML='<div class="card center muted">'+esc(e.message)+'</div>';}
+}
+function exNew(){
+  modal('<h3>➕ إنشاء سيرفر</h3><input id="exId" inputmode="numeric" placeholder="آيدي السيرفر" style="width:100%"><div id="exMsg" style="margin-top:12px"></div><div class="row" style="justify-content:space-between;margin-top:14px"><button class="btn gray" onclick="closeModal()">إلغاء</button><button class="btn" onclick="exCheck(this)">التالي</button></div>');
+  $('ov').classList.add('blur');
+}
+async function exCheck(b){
+  EX.id=$('exId').value.trim();b.disabled=true;
+  try{
+    var r=await api('/api/ext/check',{method:'POST',body:JSON.stringify({id:EX.id})});
+    if(!r.present)$('exMsg').innerHTML='<div class="warn">بوت الأمن السيبراني مو موجود بهذا السيرفر. <a href="'+esc(r.invite)+'" target="_blank" rel="noopener">أدخله من هنا</a> وبعدين اضغط التالي.</div>';
+    else $('exMsg').innerHTML='<p class="center">✅ '+esc(r.name)+'</p>'+(r.audit?'':'<div class="warn">البوت ما عنده «عرض سجل التدقيق»، أعطه الصلاحية عشان يتسجل كل شي.</div>')+'<button class="btn" style="width:100%;margin-bottom:8px" onclick="exAdd(this)">📜 لوق</button><button class="btn gray" style="width:100%;margin-bottom:8px" disabled>🎙️ تسجيلات (قريباً)</button><button class="btn gray" style="width:100%" disabled>🗂️ الكل (قريباً)</button>';
+  }catch(e){toast(e.message);}
+  b.disabled=false;
+}
+async function exAdd(b){
+  b.disabled=true;
+  try{await api('/api/ext/add',{method:'POST',body:JSON.stringify({id:EX.id})});closeModal();toast('✅ انضاف السيرفر');pgSrv();}
+  catch(e){toast(e.message);b.disabled=false;}
+}
+async function exDel(b){
+  var id=b.getAttribute('data-id');
+  if(!(await ask('تحذف السيرفر ولوقه كامل؟')))return;
+  try{await api('/api/ext/'+id,{method:'DELETE'});pgSrv();}catch(e){toast(e.message);}
+}
+function exOpen(b){
+  EX.id=b.getAttribute('data-id');EX.last='';
+  $('main').innerHTML='<div class="row"><h2>📜 لوق السيرفر</h2><button class="btn sm gray" onclick="pgSrv()">رجوع</button></div><div id="exlist"></div><div class="center"><button class="btn gray" id="exmore" onclick="exLoad()">تحميل المزيد</button></div>';
+  exLoad();
+}
+async function exLoad(){
+  try{
+    var j=await api('/api/ext/'+EX.id+'/events?before='+encodeURIComponent(EX.last));if(!$('exlist'))return;
+    j.events.forEach(function(e){EX.last=e.createdAt;$('exlist').insertAdjacentHTML('beforeend','<div class="card"><h3>'+esc(e.title)+'</h3><div style="white-space:pre-line">'+esc(e.details)+'</div><div class="muted" style="font-size:12px;margin-top:8px">👤 '+esc(e.actorTag||'—')+' • '+fmt(e.createdAt)+'</div></div>');});
+    if(!$('exlist').children.length)$('exlist').innerHTML='<div class="card center muted">ما فيه شي للحين</div>';
+    $('exmore').style.display=j.events.length<40?'none':'';
+  }catch(e){toast(e.message);}
 }
 
 /* ══ 🕵️ تقرير عضو مشبوه ══ */
@@ -4898,7 +4951,7 @@ function liveRefresh(d){
     if($('ov')||$('dismissed'))return;
     var a=document.activeElement;
     if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))return;
-    if(S.page==='rec'||S.page==='chans'||S.page==='live'||$('lvroom')||$('vrroom')||(S.page==='perms'&&S.chEdit))return;
+    if(S.page==='srv'||S.page==='rec'||S.page==='chans'||S.page==='live'||$('lvroom')||$('vrroom')||(S.page==='perms'&&S.chEdit))return;
     var y=window.pageYOffset||0;
     render();
     setTimeout(function(){window.scrollTo(0,y);},350);
